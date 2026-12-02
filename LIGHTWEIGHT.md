@@ -153,8 +153,12 @@ Tests that exercise behaviour the fork switches off are kept but marked
 - `cargo build --workspace` / `cargo check --workspace` fail: the unlinked `collab_ui` uses
   `title_bar::collab`, removed in Tier 2 (the other unlinked crates still compile). Build and
   test with `-p <crate>`; `cargo build` alone builds only `zed`.
-- Cargo prints `unused workspace dependency` warnings for the unlinked crates. They are
-  harmless.
+- Crates that only `zed` used (`acp_tools`, `auto_update_ui`, `component_preview`,
+  `edit_prediction_ui`, `feedback`, `hang_telemetry`, `input_latency_ui`, `inspector_ui`,
+  `journal`, `miniprofiler_ui`, `onboarding`, `repl`, `sidebar`, `web_search_providers`) were
+  removed from `[workspace.dependencies]` in the root `Cargo.toml` to silence cargo's
+  `unused workspace dependency` warning; they stay workspace members. If a merge brings that
+  warning back for another crate, delete its entry the same way.
 - `git_ui` still contains the review-comment feature ("Send Review to Agent" appears only if
   you add review comments in a branch diff); it does not pull in any removed crate.
 
