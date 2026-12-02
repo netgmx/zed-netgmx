@@ -146,6 +146,15 @@ Code:
 When merging upstream, conflicts here are most likely in `render_commit_history` (the
 commit row's `on_click`) and in `CommitViewOptions` constructors.
 
+### Changed files open as a single whole-file diff
+
+`assets/settings/default.json` sets `git_panel.entry_primary_click_action` to `file_diff`
+(upstream: `project_diff`). Clicking a changed file in the Changes tab therefore opens only
+that file, whole and side by side, with the changes marked on the scrollbar: the same view
+as a file in the History tab's commit details. This relies on the upstream defaults
+`diff_view_style: "split"` and `file_diff.show_full_file: true`. A double click still opens
+the project diff with all changed files.
+
 ## Behaviour changes to be aware of
 
 - No sign-in, ever: no automatic sign-in on startup and no Sign In button. `client::Client`
