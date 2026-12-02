@@ -90,6 +90,7 @@ pub struct CommitView {
     is_shallow_boundary: bool,
     file_filter: Option<RepoPath>,
     reveal_file: Option<RepoPath>,
+    full_file: bool,
     _load_diff_task: Task<Result<()>>,
 }
 
@@ -197,6 +198,9 @@ pub struct CommitViewOptions {
     /// If the file is absent from the displayed diff, normal loading is
     /// unchanged.
     pub reveal_file: Option<RepoPath>,
+    /// Shows each file's whole contents instead of only the changed hunks, and
+    /// always lays the diff out side by side.
+    pub full_file: bool,
 }
 
 impl CommitView {
@@ -217,6 +221,16 @@ impl CommitView {
 
     pub(crate) fn repository(&self) -> &Entity<Repository> {
         &self.repository
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_filter(&self) -> Option<&RepoPath> {
+        self.file_filter.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shows_full_file(&self) -> bool {
+        self.full_file
     }
 
     fn open_with_options(
@@ -316,6 +330,7 @@ impl CommitView {
             stash,
             file_filter,
             reveal_file,
+            full_file,
         } = options;
         let language_registry = project.read(cx).languages().clone();
         let is_shallow_boundary = commit_diff.is_shallow_boundary;
@@ -349,6 +364,7 @@ impl CommitView {
                 editor.set_show_bookmarks(false, cx);
                 editor.set_show_breakpoints(false, cx);
                 editor.set_show_diff_review_button(true, cx);
+                editor.set_allow_git_diff_scrollbar_markers(full_file, cx);
             });
 
             editor
@@ -388,6 +404,7 @@ impl CommitView {
                     // binary file, otherwise we'll always want it expanded,
                     // regardless of the `CommitView` settings.
                     is_binary,
+                    full_file,
                     cx,
                 )
                 .await?;
@@ -411,6 +428,7 @@ impl CommitView {
                     &commit_sha,
                     &language_registry,
                     is_binary || collapse_files,
+                    full_file,
                     cx,
                 )
                 .await?;
@@ -464,6 +482,7 @@ impl CommitView {
             is_shallow_boundary,
             file_filter,
             reveal_file,
+            full_file,
             _load_diff_task: load_diff_task,
         }
     }
@@ -476,6 +495,7 @@ impl CommitView {
         commit_sha: &str,
         language_registry: &Arc<LanguageRegistry>,
         fold: bool,
+        full_file: bool,
         cx: &mut AsyncWindowContext,
     ) -> Result<(BufferId, FileStatus)> {
         let is_created = file.old_text.is_none();
@@ -550,7 +570,7 @@ impl CommitView {
                 snapshot.file().unwrap().path().clone(),
             );
 
-            let ranges = if is_binary {
+            let ranges = if is_binary || full_file {
                 vec![language::Point::zero()..snapshot.max_point()]
             } else {
                 let diff_snapshot = buffer_diff.read(cx).snapshot(cx);
@@ -588,7 +608,9 @@ impl CommitView {
                         cx,
                     );
 
-                    if is_first_batch && editor.diff_view_style() == DiffViewStyle::Split {
+                    if is_first_batch
+                        && (full_file || editor.diff_view_style() == DiffViewStyle::Split)
+                    {
                         editor.split(window, cx);
                     }
 
@@ -674,6 +696,7 @@ impl CommitView {
         let stash = self.stash;
         let file_filter = self.file_filter.clone();
         let reveal_file = self.reveal_file.clone();
+        let full_file = self.full_file;
         let unshallow_state = self.repository.read(cx).unshallow_state();
         let can_fetch = !self.project.read(cx).is_via_collab()
             && unshallow_state != UnshallowState::Unshallowed;
@@ -740,6 +763,7 @@ impl CommitView {
                                                         stash,
                                                         file_filter,
                                                         reveal_file,
+                                                        full_file,
                                                     },
                                                     false,
                                                     window,
@@ -775,6 +799,7 @@ impl CommitView {
                                         stash,
                                         file_filter: file_filter.clone(),
                                         reveal_file: reveal_file.clone(),
+                                        full_file,
                                     },
                                     true,
                                     window,
@@ -1469,6 +1494,7 @@ impl Item for CommitView {
         let project = self.project.clone();
         let diff_view_style = self.editor.read(cx).diff_view_style();
         let multibuffer = self.multibuffer.clone();
+        let full_file = self.full_file;
         Task::ready(Some(cx.new(|cx| {
             let commit_view = cx.weak_entity();
             let editor = cx.new({
@@ -1490,6 +1516,7 @@ impl Item for CommitView {
                         editor.set_show_bookmarks(false, cx);
                         editor.set_show_breakpoints(false, cx);
                         editor.set_show_diff_review_button(true, cx);
+                        editor.set_allow_git_diff_scrollbar_markers(full_file, cx);
                         editor.register_addon(CommitDiffAddon {
                             file_statuses,
                             commit_view,
@@ -1522,6 +1549,7 @@ impl Item for CommitView {
                 is_shallow_boundary: self.is_shallow_boundary,
                 file_filter: self.file_filter.clone(),
                 reveal_file: self.reveal_file.clone(),
+                full_file: self.full_file,
                 _load_diff_task: Task::ready(Ok(())),
             }
         })))
@@ -1953,6 +1981,120 @@ mod tests {
                 Some("JSONC"),
                 Some("JSONC"),
             ]
+        );
+    }
+
+    async fn excerpt_rows_for_single_file_commit(
+        full_file: bool,
+        cx: &mut TestAppContext,
+    ) -> (Vec<std::ops::Range<u32>>, bool) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            crate::init(cx);
+        });
+
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".git": {}, "a.txt": "" }))
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
+            multi_workspace.workspace().clone()
+        });
+        cx.run_until_parked();
+        let repository = project
+            .read_with(cx, |project, cx| project.active_repository(cx))
+            .expect("project should have a repository");
+
+        let old_text = (0..200)
+            .map(|row| format!("line {row}\n"))
+            .collect::<String>();
+        let new_text = old_text.replace("line 100\n", "changed line 100\n");
+        let commit_diff = CommitDiff {
+            files: vec![CommitFile {
+                path: RepoPath::new("a.txt").expect("should be valid repository path"),
+                old_text: Some(old_text),
+                new_text: Some(new_text),
+                is_binary: false,
+            }],
+            is_shallow_boundary: false,
+        };
+        let commit_details = CommitDetails {
+            sha: "a".repeat(40).into(),
+            message: "commit message".into(),
+            commit_timestamp: 0,
+            author_email: "dino@zed.dev".into(),
+            author_name: "dino".into(),
+        };
+
+        let commit_view = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project = workspace.project().clone();
+            let options = CommitViewOptions {
+                file_filter: Some(RepoPath::new("a.txt").expect("should be valid repository path")),
+                full_file,
+                ..Default::default()
+            };
+            let commit_view = cx.new(|cx| {
+                CommitView::new(
+                    commit_details,
+                    commit_diff,
+                    repository,
+                    project,
+                    workspace_entity,
+                    options,
+                    window,
+                    cx,
+                )
+            });
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.add_item(Box::new(commit_view.clone()), true, true, None, window, cx);
+            });
+            commit_view
+        });
+        cx.run_until_parked();
+
+        commit_view.read_with(cx, |commit_view, cx| {
+            let splittable_editor = commit_view.editor.read(cx);
+            let multi_buffer = splittable_editor.rhs_editor().read(cx).buffer().read(cx);
+            let buffer = multi_buffer
+                .all_buffers()
+                .into_iter()
+                .next()
+                .expect("commit view should contain the file");
+            let buffer = buffer.read(cx);
+            let rows = multi_buffer
+                .snapshot(cx)
+                .excerpts()
+                .map(|excerpt| {
+                    let range = excerpt.context.to_point(buffer);
+                    range.start.row..range.end.row
+                })
+                .collect();
+            (rows, splittable_editor.is_split())
+        })
+    }
+
+    #[gpui::test]
+    async fn test_full_file_option_shows_whole_file_side_by_side(cx: &mut TestAppContext) {
+        let (rows, is_split) = excerpt_rows_for_single_file_commit(true, cx).await;
+        assert_eq!(rows, vec![0..200], "the whole file should be one excerpt");
+        assert!(is_split, "a full-file view should be side by side");
+    }
+
+    #[gpui::test]
+    async fn test_without_full_file_option_shows_only_changed_hunks(cx: &mut TestAppContext) {
+        let (rows, _) = excerpt_rows_for_single_file_commit(false, cx).await;
+        assert_eq!(rows.len(), 1);
+        let row_range = &rows[0];
+        assert!(
+            row_range.start > 0 && row_range.end < 200 && row_range.contains(&100),
+            "expected a context excerpt around line 100, got {row_range:?}"
         );
     }
 

@@ -119,6 +119,33 @@ Tests that exercise behaviour the fork switches off are kept but marked
 
 `git grep -n 'lightweight fork'` lists every marker and comment the fork adds.
 
+## Added in the fork
+
+### Commit details in the Git panel's History tab
+
+Upstream opens a commit diff tab with every changed file when a commit is clicked in the
+History tab. Here:
+
+- Clicking a commit (or Enter) switches the History tab to a detail view: a back button
+  (Escape also works), the commit message, author and date, and the list of changed files
+  (up/down and Enter work in that list).
+- Clicking a changed file opens that one file as a side-by-side diff of the whole file,
+  not only the changed hunks.
+  The scrollbar marks the changed parts in the version-control colours (added, modified,
+  deleted), as in a normal file editor; the `scrollbar.git_diff` setting turns this off.
+
+Code:
+
+- `crates/git_ui/src/git_panel.rs`: `HistoryCommitDetail` state,
+  `open_history_commit_detail`, `render_history_commit_detail*`, and the History branches of
+  `cancel`, `select_next`, `select_previous` and `open_diff`.
+- `crates/git_ui/src/commit_view.rs`: the `full_file` option of `CommitViewOptions`
+  (one excerpt per file covering the whole file, always split, scrollbar diff markers
+  enabled through `set_allow_git_diff_scrollbar_markers`).
+
+When merging upstream, conflicts here are most likely in `render_commit_history` (the
+commit row's `on_click`) and in `CommitViewOptions` constructors.
+
 ## Behaviour changes to be aware of
 
 - No sign-in, ever: no automatic sign-in on startup and no Sign In button. `client::Client`

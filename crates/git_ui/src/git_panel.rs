@@ -9,7 +9,7 @@ use crate::commit_context_menu::{
 };
 use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
-use crate::commit_view::CommitView;
+use crate::commit_view::{CommitView, CommitViewOptions};
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
 use crate::project_diff::{Diff, ProjectDiff};
 use crate::remote_output::{self, RemoteAction, SuccessMessage};
@@ -31,13 +31,13 @@ use file_icons::FileIcons;
 use git::Oid;
 use git::commit::ParsedCommitMessage;
 use git::repository::{
-    Branch, CommitData, CommitDetails, CommitOptions, CommitSummary, FetchOptions,
+    Branch, CommitData, CommitDetails, CommitFileStatus, CommitOptions, CommitSummary, FetchOptions,
     GitAccess, GitCommitTemplate, GitCommitter, InitialGraphCommitData, LogOrder, LogSource,
     PushOptions, Remote, RemoteCommandOutput, ResetMode, Upstream, UpstreamTracking,
     UpstreamTrackingStatus, get_git_committer,
 };
 use git::stash::GitStash;
-use git::status::{DiffStat, StageStatus};
+use git::status::{DiffStat, StageStatus, StatusCode, TrackedStatus};
 use git::{
     Amend, Commit, RestoreFile, Signoff, SkipHooks, ToggleStaged, repository::RepoPath,
     status::FileStatus,
@@ -88,7 +88,8 @@ use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{
     ButtonLike, Checkbox, Chip, ContextMenu, ContextMenuEntry, Divider, DocumentationSide,
-    ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle,
+    ElevationIndex, IndentGuideColors, KeyBinding, ListItem, ListItemSpacing, PopoverMenu,
+    PopoverMenuHandle,
     ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, Tooltip, WithScrollbar,
     prelude::*,
 };
@@ -1284,6 +1285,7 @@ pub struct GitPanel {
     focused_history_entry: Option<usize>,
     active_history_sha: Option<Oid>,
     history_keyboard_nav: bool,
+    history_detail: Option<HistoryCommitDetail>,
     _commit_message_buffer_subscription: Option<Subscription>,
     _repo_subscriptions: Vec<Subscription>,
     git_access: Option<Result<GitAccess, SharedString>>,
@@ -1356,6 +1358,48 @@ impl From<&Arc<InitialGraphCommitData>> for CommitHistoryEntry {
                 .into_iter()
                 .map(|tag_name| SharedString::from(tag_name.to_string()))
                 .collect(),
+        }
+    }
+}
+
+/// The History tab's view of a single commit: its message and changed files.
+struct HistoryCommitDetail {
+    sha: Oid,
+    repository: WeakEntity<Repository>,
+    state: HistoryCommitDetailState,
+    selected_file: Option<usize>,
+    files_scroll_handle: UniformListScrollHandle,
+    _load_task: Task<()>,
+}
+
+enum HistoryCommitDetailState {
+    Loading,
+    Loaded {
+        details: CommitDetails,
+        files: Rc<[HistoryChangedFile]>,
+    },
+    Error(SharedString),
+}
+
+#[derive(Clone)]
+struct HistoryChangedFile {
+    repo_path: RepoPath,
+    status: FileStatus,
+}
+
+impl HistoryChangedFile {
+    fn new(repo_path: RepoPath, status: CommitFileStatus) -> Self {
+        let status_code = match status {
+            CommitFileStatus::Added => StatusCode::Added,
+            CommitFileStatus::Deleted => StatusCode::Deleted,
+            CommitFileStatus::Modified => StatusCode::Modified,
+        };
+        Self {
+            repo_path,
+            status: FileStatus::Tracked(TrackedStatus {
+                index_status: status_code,
+                worktree_status: StatusCode::Unmodified,
+            }),
         }
     }
 }
@@ -1671,6 +1715,7 @@ impl GitPanel {
                 focused_history_entry: None,
                 active_history_sha: None,
                 history_keyboard_nav: false,
+                history_detail: None,
                 _commit_message_buffer_subscription: None,
                 _repo_subscriptions: Vec::new(),
                 git_access: None,
@@ -2047,7 +2092,9 @@ impl GitPanel {
     }
 
     fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab == GitPanelTab::Changes && self.has_marks() {
+        if self.active_tab == GitPanelTab::History && self.history_detail.is_some() {
+            self.close_history_commit_detail(cx);
+        } else if self.active_tab == GitPanelTab::Changes && self.has_marks() {
             self.clear_marks();
             cx.notify();
         } else {
@@ -2471,7 +2518,11 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) {
         if self.active_tab == GitPanelTab::History {
-            self.select_previous_history_entry(cx);
+            if self.history_detail.is_some() {
+                self.select_history_detail_file(-1, cx);
+            } else {
+                self.select_previous_history_entry(cx);
+            }
             return;
         }
 
@@ -2550,7 +2601,11 @@ impl GitPanel {
 
     fn select_next(&mut self, _: &menu::SelectNext, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == GitPanelTab::History {
-            self.select_next_history_entry(cx);
+            if self.history_detail.is_some() {
+                self.select_history_detail_file(1, cx);
+            } else {
+                self.select_next_history_entry(cx);
+            }
             return;
         }
 
@@ -2807,7 +2862,11 @@ impl GitPanel {
 
     fn open_diff(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == GitPanelTab::History {
-            self.open_selected_history_commit(window, cx);
+            if self.history_detail.is_some() {
+                self.open_selected_history_detail_file(window, cx);
+            } else {
+                self.open_selected_history_commit(cx);
+            }
             return;
         }
         if self.selection_target_kind() == Some(SelectionTargetKind::Directory)
@@ -5348,6 +5407,7 @@ impl GitPanel {
             }
             self.reset_git_access();
             self._repo_subscriptions.clear();
+            self.history_detail = None;
             if self.active_tab == GitPanelTab::History {
                 self.set_commit_history(CommitHistory::Loading, cx);
             }
@@ -5509,6 +5569,7 @@ impl GitPanel {
         let active_repository = self.project.read(cx).active_repository(cx);
         if active_repository != self.active_repository {
             self.active_repository = active_repository;
+            self.history_detail = None;
             self.reset_git_access();
             self.clear_marks();
             self.reset_branch_state(window, cx);
@@ -7287,12 +7348,263 @@ impl GitPanel {
                 CommitHistory::Loaded(entries) if entries.is_empty() => {
                     this.child(Self::render_history_placeholder("No commits yet"))
                 }
+                _ if self.history_detail.is_some() => {
+                    this.child(self.render_history_commit_detail(window, cx))
+                }
                 CommitHistory::Loaded(_) => match self.render_commit_history(window, cx) {
                     Some(history) => this.child(history),
                     None => this.child(Self::render_history_placeholder("Failed to load commits")),
                 },
             }
         })
+    }
+
+    fn render_history_commit_detail(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(detail) = self.history_detail.as_ref() else {
+            return Empty.into_any_element();
+        };
+        let sha_string = detail.sha.to_string();
+        let short_sha: SharedString = sha_string
+            .get(..git::SHORT_SHA_LENGTH)
+            .unwrap_or(&sha_string)
+            .to_string()
+            .into();
+
+        let header = h_flex()
+            .w_full()
+            .px_1()
+            .py_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                IconButton::new("history-commit-detail-back", IconName::ArrowLeft)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Back to History"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_history_commit_detail(cx);
+                    })),
+            )
+            .child(Label::new("Commit").size(LabelSize::Small))
+            .child(
+                Label::new(short_sha)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .buffer_font(cx),
+            );
+
+        let body = match &detail.state {
+            HistoryCommitDetailState::Loading => {
+                Self::render_history_placeholder("Loading Commit…").into_any_element()
+            }
+            HistoryCommitDetailState::Error(error) => v_flex()
+                .flex_1()
+                .px_2()
+                .gap_1()
+                .justify_center()
+                .items_center()
+                .child(Label::new("Failed to load commit").color(Color::Muted))
+                .child(
+                    Label::new(error.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+            HistoryCommitDetailState::Loaded { details, files } => self
+                .render_history_commit_detail_body(
+                    detail,
+                    &sha_string,
+                    details,
+                    files.clone(),
+                    window,
+                    cx,
+                ),
+        };
+
+        v_flex()
+            .flex_1()
+            .size_full()
+            .overflow_hidden()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_history_commit_detail_body(
+        &self,
+        detail: &HistoryCommitDetail,
+        sha_string: &str,
+        details: &CommitDetails,
+        files: Rc<[HistoryChangedFile]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let message = details.message.trim();
+        let (subject, description) = match message.split_once('\n') {
+            Some((subject, description)) => (subject.trim(), description.trim()),
+            None => (message, ""),
+        };
+        let date_style = GitPanelSettings::get_global(cx).date_style;
+        let formatted_time = OffsetDateTime::from_unix_timestamp(details.commit_timestamp)
+            .ok()
+            .map(|date| crate::git_timestamp::format_git_date(date, date_style, cx));
+        let remote = self.git_remote(cx);
+        let avatar = CommitAvatar::new(
+            &SharedString::from(sha_string.to_string()),
+            Some(details.author_email.clone()),
+            remote.as_ref(),
+        )
+        .size(px(14.))
+        .render(window, cx);
+
+        let file_count = files.len();
+        let selected_file = detail.selected_file;
+        let show_focus_border =
+            self.history_keyboard_nav && self.focus_handle.is_focused(window);
+        let files_scroll_handle = detail.files_scroll_handle.clone();
+        let path_style = self
+            .active_repository
+            .as_ref()
+            .map(|repository| repository.read(cx).path_style)
+            .unwrap_or_else(PathStyle::local);
+
+        let message_section = v_flex()
+            .id("history-commit-detail-message")
+            .w_full()
+            .max_h(px(240.))
+            .overflow_y_scroll()
+            .px_2()
+            .py_1p5()
+            .gap_1()
+            .child(Label::new(subject.to_string()).weight(gpui::FontWeight::SEMIBOLD))
+            .when(!description.is_empty(), |this| {
+                this.child(
+                    Label::new(description.to_string())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(div().flex_none().child(avatar))
+                    .child(
+                        Label::new(details.author_name.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
+                    .when_some(formatted_time, |this, formatted_time| {
+                        this.child(
+                            Label::new("•")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .alpha(0.5),
+                        )
+                        .child(
+                            Label::new(formatted_time)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .flex_none(),
+                        )
+                    }),
+            );
+
+        let files_header = h_flex().px_2().py_1().child(
+            Label::new(if file_count == 1 {
+                "1 Changed File".to_string()
+            } else {
+                format!("{file_count} Changed Files")
+            })
+            .size(LabelSize::Small)
+            .color(Color::Muted),
+        );
+
+        let git_panel = cx.weak_entity();
+        let files_list = uniform_list("history-commit-detail-files", file_count, {
+            move |range, _window, _cx| {
+                files[range.clone()]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, file)| {
+                        let index = range.start + offset;
+                        let file_name = file
+                            .repo_path
+                            .file_name()
+                            .map(|name| name.to_string())
+                            .unwrap_or_else(|| file.repo_path.display(path_style).to_string());
+                        let directory = file
+                            .repo_path
+                            .parent()
+                            .map(|parent| parent.display(path_style).to_string())
+                            .filter(|parent| !parent.is_empty());
+                        let full_path = file.repo_path.display(path_style).to_string();
+                        let is_selected = selected_file == Some(index);
+                        let git_panel = git_panel.clone();
+                        ListItem::new(("history-commit-detail-file", index))
+                            .spacing(ListItemSpacing::Sparse)
+                            .toggle_state(is_selected)
+                            .when(is_selected && show_focus_border, |this| {
+                                this.outlined()
+                            })
+                            .start_slot(git_status_icon(file.status))
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(Label::new(file_name).truncate())
+                                    .when_some(directory, |this, directory| {
+                                        this.child(
+                                            Label::new(directory)
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted)
+                                                .truncate_start(),
+                                        )
+                                    }),
+                            )
+                            .tooltip(move |_, cx| {
+                                Tooltip::with_meta(
+                                    "View Side-by-Side Diff",
+                                    None,
+                                    full_path.clone(),
+                                    cx,
+                                )
+                            })
+                            .on_click(move |_, window, cx| {
+                                git_panel
+                                    .update(cx, |panel, cx| {
+                                        panel.history_keyboard_nav = false;
+                                        panel.open_history_detail_file(index, window, cx);
+                                    })
+                                    .ok();
+                            })
+                            .into_any_element()
+                    })
+                    .collect()
+            }
+        })
+        .size_full()
+        .track_scroll(&files_scroll_handle);
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(message_section)
+            .child(Divider::horizontal().color(ui::DividerColor::BorderFaded))
+            .child(files_header)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(files_list)
+                    .vertical_scrollbar_for(&files_scroll_handle, window, cx),
+            )
+            .into_any_element()
     }
 
     fn render_history_placeholder(message: &'static str) -> impl IntoElement {
@@ -7372,24 +7684,145 @@ impl GitPanel {
         cx.notify();
     }
 
-    fn open_selected_history_commit(&self, window: &mut Window, cx: &mut App) {
+    fn open_selected_history_commit(&mut self, cx: &mut Context<Self>) {
         let Some(index) = self.focused_history_entry else {
             return;
         };
         let Some(entry) = self.commit_history_entries().get(index) else {
             return;
         };
-        let Some(active_repository) = self.active_repository.as_ref() else {
+        let sha = entry.sha;
+        self.open_history_commit_detail(sha, cx);
+    }
+
+    fn open_history_commit_detail(&mut self, sha: Oid, cx: &mut Context<Self>) {
+        let Some(repository) = self.active_repository.clone() else {
             return;
         };
+        let sha_string = sha.to_string();
+        let (details_task, diff_task) = repository.update(cx, |repository, cx| {
+            (
+                repository.show_commit(sha_string.clone(), cx),
+                repository.load_commit_diff(sha_string, false, cx),
+            )
+        });
+        let load_task = cx.spawn(async move |this, cx| {
+            let (details, diff) = futures::join!(details_task, diff_task);
+            let state = match (details, diff) {
+                (Ok(details), Ok(diff)) => HistoryCommitDetailState::Loaded {
+                    details,
+                    files: diff
+                        .files
+                        .iter()
+                        .map(|file| HistoryChangedFile::new(file.path.clone(), file.status()))
+                        .collect(),
+                },
+                (Err(error), _) | (_, Err(error)) => {
+                    log::error!("failed to load commit {sha}: {error:#}");
+                    HistoryCommitDetailState::Error(error.to_string().into())
+                }
+            };
+            this.update(cx, |this, cx| {
+                if let Some(detail) = this.history_detail.as_mut()
+                    && detail.sha == sha
+                {
+                    detail.state = state;
+                    cx.notify();
+                }
+            })
+            .log_err();
+        });
+        self.history_detail = Some(HistoryCommitDetail {
+            sha,
+            repository: repository.downgrade(),
+            state: HistoryCommitDetailState::Loading,
+            selected_file: None,
+            files_scroll_handle: UniformListScrollHandle::new(),
+            _load_task: load_task,
+        });
+        self.history_keyboard_nav = false;
+        cx.notify();
+    }
+
+    fn close_history_commit_detail(&mut self, cx: &mut Context<Self>) {
+        if self.history_detail.take().is_some() {
+            if let Some(index) = self.focused_history_entry {
+                self.commit_history_scroll_handle
+                    .scroll_to_item(index, ScrollStrategy::Center);
+            }
+            cx.notify();
+        }
+    }
+
+    fn history_detail_files(&self) -> Option<Rc<[HistoryChangedFile]>> {
+        match &self.history_detail.as_ref()?.state {
+            HistoryCommitDetailState::Loaded { files, .. } => Some(files.clone()),
+            HistoryCommitDetailState::Loading | HistoryCommitDetailState::Error(_) => None,
+        }
+    }
+
+    fn select_history_detail_file(&mut self, direction: isize, cx: &mut Context<Self>) {
+        let Some(files) = self.history_detail_files() else {
+            return;
+        };
+        let Some(detail) = self.history_detail.as_mut() else {
+            return;
+        };
+        let Some(last_index) = files.len().checked_sub(1) else {
+            return;
+        };
+        let new_index = match detail.selected_file {
+            None => 0,
+            Some(index) => index.saturating_add_signed(direction).min(last_index),
+        };
+        detail.selected_file = Some(new_index);
+        detail
+            .files_scroll_handle
+            .scroll_to_item(new_index, ScrollStrategy::Center);
+        self.history_keyboard_nav = true;
+        cx.notify();
+    }
+
+    fn open_selected_history_detail_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .history_detail
+            .as_ref()
+            .and_then(|detail| detail.selected_file)
+        else {
+            return;
+        };
+        self.open_history_detail_file(index, window, cx);
+    }
+
+    fn open_history_detail_file(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self
+            .history_detail_files()
+            .and_then(|files| files.get(index).cloned())
+        else {
+            return;
+        };
+        let Some(detail) = self.history_detail.as_mut() else {
+            return;
+        };
+        detail.selected_file = Some(index);
         CommitView::open(
-            entry.sha.to_string(),
-            active_repository.downgrade(),
+            detail.sha.to_string(),
+            detail.repository.clone(),
             self.workspace.clone(),
-            Default::default(),
+            CommitViewOptions {
+                file_filter: Some(file.repo_path),
+                full_file: true,
+                ..Default::default()
+            },
             window,
             cx,
         );
+        cx.notify();
     }
 
     fn deploy_history_context_menu(
@@ -7585,7 +8018,6 @@ impl GitPanel {
         };
         let entries = entries.clone();
         let active_repository = self.active_repository.as_ref()?;
-        let workspace = self.workspace.clone();
         let repo_weak = active_repository.downgrade();
         let item_count = entries.len();
         let commit_history_scroll_handle = self.commit_history_scroll_handle.clone();
@@ -7617,7 +8049,6 @@ impl GitPanel {
                 .overflow_hidden()
                 .child(
                     uniform_list("commit_history_list", item_count, {
-                        let workspace = workspace;
                         let repo_weak = repo_weak;
                         let git_panel = cx.weak_entity();
                         move |range, window, cx| {
@@ -7689,9 +8120,7 @@ impl GitPanel {
                                     let is_active = active_history_sha == Some(entry.sha);
                                     let is_context_menu_target =
                                         context_menu_target_index == Some(index);
-                                    let workspace = workspace.clone();
-                                    let repo = repo_weak.clone();
-                                    let sha_for_click = sha_string;
+                                    let sha = entry.sha;
 
                                     let dot_separator = || {
                                         Label::new("•")
@@ -7850,7 +8279,7 @@ impl GitPanel {
                                                 };
 
                                                 Tooltip::with_meta(
-                                                    "View Commit Diff",
+                                                    "View Commit Details",
                                                     None,
                                                     description,
                                                     cx,
@@ -7885,15 +8314,15 @@ impl GitPanel {
                                                 cx.stop_propagation();
                                             }
                                         })
-                                        .on_click(move |_, window, cx| {
-                                            CommitView::open(
-                                                sha_for_click.clone(),
-                                                repo.clone(),
-                                                workspace.clone(),
-                                                Default::default(),
-                                                window,
-                                                cx,
-                                            );
+                                        .on_click({
+                                            let git_panel = git_panel.clone();
+                                            move |_, _, cx| {
+                                                git_panel
+                                                    .update(cx, |panel, cx| {
+                                                        panel.open_history_commit_detail(sha, cx);
+                                                    })
+                                                    .ok();
+                                            }
                                         })
                                         .into_any_element()
                                 })
@@ -11106,6 +11535,95 @@ mod tests {
             });
             self.cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    async fn test_history_tab_click_opens_commit_detail_and_back_returns(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let (mut test, [_, middle_sha, _]) = history_panel_with_commits(cx).await;
+        test.panel.update_in(&mut test.cx, |panel, window, cx| {
+            panel.focused_history_entry = Some(1);
+            panel.open_diff(&menu::Confirm, window, cx);
+        });
+        test.cx.run_until_parked();
+
+        test.panel.read_with(&test.cx, |panel, _| {
+            let detail = panel
+                .history_detail
+                .as_ref()
+                .expect("confirming a commit should open its details");
+            assert_eq!(detail.sha, middle_sha);
+            let HistoryCommitDetailState::Loaded { details, files } = &detail.state else {
+                panic!("commit details should have loaded");
+            };
+            assert_eq!(details.message.as_ref(), "initial commit");
+            assert!(files.is_empty());
+        });
+        let opened_commit_view = test.workspace.read_with(&test.cx, |workspace, cx| {
+            workspace.active_item_as::<CommitView>(cx).is_some()
+        });
+        assert!(
+            !opened_commit_view,
+            "opening the details should not open a commit diff tab"
+        );
+
+        test.panel.update_in(&mut test.cx, |panel, window, cx| {
+            panel.cancel(&menu::Cancel, window, cx);
+        });
+        test.panel.read_with(&test.cx, |panel, _| {
+            assert!(panel.history_detail.is_none(), "cancel should return to the list");
+            assert_eq!(panel.focused_history_entry, Some(1));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_history_commit_detail_file_opens_full_file_commit_view(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let (mut test, [newest_sha, _, _]) = history_panel_with_commits(cx).await;
+        test.panel.update(&mut test.cx, |panel, cx| {
+            panel.open_history_commit_detail(newest_sha, cx);
+        });
+        test.cx.run_until_parked();
+
+        let repo_path = RepoPath::new("src/main.rs").unwrap();
+        test.panel.update_in(&mut test.cx, |panel, window, cx| {
+            let detail = panel.history_detail.as_mut().unwrap();
+            let HistoryCommitDetailState::Loaded { files, .. } = &mut detail.state else {
+                panic!("commit details should have loaded");
+            };
+            *files = Rc::from([HistoryChangedFile::new(
+                repo_path.clone(),
+                CommitFileStatus::Modified,
+            )]);
+            panel.select_next(&menu::SelectNext, window, cx);
+            panel.open_diff(&menu::Confirm, window, cx);
+        });
+        test.cx.run_until_parked();
+
+        let commit_view = test
+            .workspace
+            .read_with(&test.cx, |workspace, cx| {
+                workspace.active_item_as::<CommitView>(cx)
+            })
+            .expect("opening a changed file should open a commit diff tab");
+        commit_view.read_with(&test.cx, |commit_view, _| {
+            assert_eq!(commit_view.commit_sha().as_ref(), newest_sha.to_string());
+            assert_eq!(commit_view.file_filter(), Some(&repo_path));
+            assert!(commit_view.shows_full_file());
+        });
+        test.panel.read_with(&test.cx, |panel, _| {
+            let detail = panel
+                .history_detail
+                .as_ref()
+                .expect("opening a file should keep the details open");
+            assert_eq!(detail.selected_file, Some(0));
+        });
     }
 
     #[gpui::test]
