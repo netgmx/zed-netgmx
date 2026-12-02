@@ -575,7 +575,9 @@ impl Telemetry {
         // RUST_LOG=telemetry=trace to debug telemetry events
         log::trace!(target: "telemetry", "{:?}", event);
 
-        if !state.settings.metrics {
+        // Lightweight fork: events are never queued or uploaded. Unit tests still exercise
+        // the queueing logic below.
+        if !cfg!(test) || !state.settings.metrics {
             return;
         }
 

@@ -1,0 +1,234 @@
+# Lightweight fork
+
+This branch (`lightweight`) is a trimmed build of Zed focused on the editor, Git and the
+terminal. AI, collaboration, sign-in, the debugger UI, telemetry upload, auto-update and a
+handful of developer tools are cut out of the `zed` binary.
+
+Base: upstream `main` at `ce4f619654` ("gpui_windows: Don't draw the system border around
+pop-up windows").
+
+The removed crates are **not deleted** from `crates/`. They are only unlinked from the `zed`
+binary. Keeping them avoids huge merge conflicts with upstream; `cargo build` / `cargo run`
+only build `crates/zed` (the workspace `default-members`), so the unlinked crates are never
+compiled. Some of them no longer compile on their own (see "Known limitations").
+
+## Result
+
+| | Before | After |
+|---|---|---|
+| Crates in the `zed` dependency graph | 1093 | 916 |
+| Workspace crates in the `zed` dependency graph | 227 | 166 |
+
+Measured with `cargo tree -p zed -e normal --prefix none | awk '{print $1}' | sort -u`.
+
+Gone from the graph, among others: all LLM provider crates (Anthropic, OpenAI, Bedrock +
+the whole AWS SDK, Google, Ollama, Mistral, DeepSeek, …), Copilot, LiveKit + `webrtc-sys`,
+`cpal` / `rodio`, screen capture (`zed-scap`), LMDB (`heed`, used by the prompt store).
+
+## What was removed
+
+### Tier 1 — features unhooked from `crates/zed`
+
+Their `init` calls, panels, status bar items, toolbar items, menus and URL handlers were
+removed from `crates/zed`, and the crates were dropped from `crates/zed/Cargo.toml`.
+
+| Area | Crates no longer linked |
+|---|---|
+| AI / agent | `agent`, `agent_ui`, `agent_servers`, `agent_settings`, `agent_skills`, `acp_thread`, `acp_tools`, `action_log`, `language_model`, `language_models`, `language_model_selector`, `prompt_store`, `web_search`, `web_search_providers`, `sidebar` (agent threads sidebar), all provider crates |
+| Edit prediction | `edit_prediction`, `edit_prediction_ui`, `codestral`, `copilot`, `copilot_chat`, `copilot_ui`, `ai_onboarding` |
+| Collaboration / sign-in | `collab_ui`, `call`, `channel`, `livekit_client`, `audio` |
+| Debugger | `debugger_ui`, `debugger_tools`, `dap_adapters`, `debug_adapter_extension` |
+| Notebooks | `repl` |
+| Onboarding / feedback | `onboarding`, `feedback` |
+| Telemetry / reliability | `hang_telemetry`, `input_latency_ui`, `zed::telemetry_log`, `zed::reliability` (crash/hang upload, staff build timings) |
+| Developer tools | `component_preview`, `inspector_ui`, `miniprofiler_ui`, `journal` |
+| Auto-update | `auto_update_ui` (the `auto_update` crate stays linked, see Tier 3) |
+| Visual tests | `zed-visual-test-runner` binary and the `visual-tests` feature (built on the agent test harness) |
+
+Files in `crates/zed`:
+
+- `src/main.rs` — calls `title_bar::init` directly: upstream only calls it from
+  `collab_ui::init`, so without this line the window has no title bar (no application menu,
+  project/branch pickers or window buttons). Removed init calls for everything above, the telemetry start-up block
+  (`system_id` / `installation_id`, "App Opened" events), automatic sign-in (`authenticate`),
+  onboarding on first launch, `zed://agent`, `zed://skill` and channel link handling,
+  `reliability` module.
+- `src/zed.rs` — removed agent panel, collab panel, debug panel, the agent threads sidebar
+  registration, edit prediction status button, input latency reporting, the AGENTS.md
+  watcher, DAP / ACP / telemetry log toolbar items, agent diff toolbar, multibuffer hint
+  (onboarding), merge-conflict "resolve with agent" status item.
+- `src/zed/open_listener.rs` — removed `AgentPanel` / `InstallSkill` request kinds and
+  channel links; first launch opens an empty editor instead of onboarding.
+- `src/zed/app_menus.rs` — removed Collab/Debugger/Agent panel items, Debugger run items,
+  Check for Updates, release notes, telemetry log, onboarding, feedback and social links.
+- `src/zed/quick_action_bar.rs` — removed inline-assist button, "Add to Agent Thread" and
+  the REPL menu.
+- Deleted: `src/zed/edit_prediction_registry.rs`, `src/zed/telemetry_log.rs`,
+  `src/zed/quick_action_bar/repl_menu.rs`, `src/reliability*`, `src/visual_test_runner.rs`,
+  `src/zed/visual_tests.rs`.
+
+Kept on purpose although marked optional in the original plan: `dev_container`,
+`svg_preview`, `tabular_data_preview`, `which_key` (small, editor-related).
+
+### Tier 2 — cuts inside core crates
+
+The rule here was: remove only code that needs a removed crate, plus the sign-in UI, to keep
+the diff against upstream small.
+
+| Crate | Change |
+|---|---|
+| `client` | `Telemetry::report_event` returns early (outside unit tests), so no event is ever queued or uploaded. One-line change in `src/telemetry.rs`. |
+| `title_bar` | Removed Sign In button, "Signing in…" label, connection status, collaborator list and call controls (`collab.rs`), update indicator (`update_version.rs`), plan chip (`plan_chip.rs`), Classic/Agentic layout actions. The user menu now only has Settings, Keymap, Themes, Icon Themes, Extensions. Dropped deps `agent_settings`, `auto_update`, `call`, `channel`, `livekit_client`, `cloud_api_types`, `rpc`, `semver` and the `screen-capture` gpui feature. |
+| `git_ui` | Removed AI commit message generation (button, model picker, prompt building, configuration tooltip, `GenerateCommitMessage` handler), "Resolve with Agent" on conflicts, the merge conflict status item (`MergeConflictIndicator`, agent-only), "Review Diff" button in branch diff. Dropped deps `agent_settings`, `language_model`, `language_model_selector`, `prompt_store`. The optional `call` feature is no longer enabled by `zed`. |
+| `settings_ui` | Removed pages AI, Collaboration (audio), Debugger; sections Privacy (telemetry) and Auto Update; the edit-prediction parts of language settings and the status bar; sub-pages LLM providers, external agents, MCP servers, skills, skill creator, tool permissions, sandbox, edit prediction providers; Ollama model picker and audio device renderers. Dropped deps `agent`, `agent_settings`, `agent_skills`, `audio`, `codestral`, `context_server`, `copilot`, `copilot_ui`, `cpal`, `edit_prediction`, `edit_prediction_ui`, `http_proxy`, `language_model`, `rodio`, `zed_credentials_provider`. |
+| `workspace` | `MultiWorkspace::multi_workspace_enabled` always returns `false` (the multi-workspace sidebar comes from the agent crates; upstream behaves the same with `disable_ai: true`). Agent card and "Return to Onboarding" removed from the welcome page. Dropped dep `agent_settings`; `multi_workspace_tests.rs` deleted. |
+| `diagnostics` | Removed inline-assist toolbar button. Dropped dep `agent_settings`. |
+| `file_finder` | Removed channel search results (`Match::Channel`). Dropped deps `channel`, `fuzzy`. |
+| `language_tools` | Removed Copilot language-server sync in the LSP log. Dropped dep `edit_prediction`. |
+| `zed` / `gpui_platform` | Dropped the `screen-capture` feature (only used for collab screen sharing). |
+
+### Keymaps
+
+The default keymaps are loaded with `.unwrap()`; a binding to an action whose crate is not
+linked crashes Zed at startup. `script/lightweight-strip-keymaps` removes:
+
+- bindings whose action is not registered in the built binary, and
+- bindings in namespaces of removed features whose actions still exist in `zed_actions` but
+  have no handler: `agent`, `agents_sidebar`, `assistant`, `auto_update`, `collab`,
+  `debug_panel`, `debugger`, `multi_workspace`.
+
+Context blocks left empty are removed. Comments directly above a removed binding are removed
+only when they mention a removed feature. The first run removed 619 bindings from
+`assets/keymaps/**`.
+
+### Tests removed with their features
+
+`git_ui` commit-message prompt/diff-compression tests, `settings_ui` skills and LLM-provider
+tests, `workspace/src/multi_workspace_tests.rs`, `zed` `zed://agent` / `zed://skill` URL
+parsing tests, the VSCode-overlay step of `test_base_keymap` (it asserted `f5 →
+debugger::Start`), and the onboarding `FIRST_OPEN` setup in startup tests.
+
+Tests that exercise behaviour the fork switches off are kept but marked
+`#[ignore = "lightweight fork: …"]`, so they merge cleanly with upstream:
+
+- multi-workspace (several projects in one window): 5 in `workspace`
+  (`persistence.rs`, `workspace.rs`) and 11 in `zed` (`zed.rs`, `open_listener.rs`);
+- AI on/off: `test_disable_ai_filters_keybindings`,
+  `test_disable_ai_menu_update_with_malformed_keymap`, `test_reload_keymaps_rebuilds_menus`;
+- `test_action_namespaces` (snapshot of all registered action namespaces).
+
+`git grep -n 'lightweight fork'` lists every marker and comment the fork adds.
+
+## Behaviour changes to be aware of
+
+- No sign-in, ever: no automatic sign-in on startup and no Sign In button. `client::Client`
+  still exists because many core crates use it as a type (and for HTTP).
+- No telemetry: events are dropped in `Telemetry::report_event`. `telemetry.log` stays empty.
+  Crash minidumps are only written locally (and only with `ZED_GENERATE_MINIDUMPS=1`); nothing
+  uploads them.
+- No auto-update checks (the updater is never initialised).
+- `zed://agent`, `zed://skill` and `zed.dev/channel/...` links are no longer handled.
+- Settings keys for removed features (`agent`, `edit_predictions`, `collaboration_panel`, …)
+  are still accepted in `settings.json` — `settings_content` is unchanged — they just do
+  nothing.
+- Opening a second project opens a second window (as upstream does with `disable_ai: true`);
+  there is no project sidebar grouping several projects in one window.
+- Breakpoints can still be toggled in the gutter (they live in `editor`/`project`), but there
+  is no debugger to use them.
+
+## Tier 3 — still linked, deliberately
+
+| Crate | Why it stays |
+|---|---|
+| `client`, `rpc`, `proto`, `remote` | Core types; SSH remote editing needs them. |
+| `auto_update` | `remote_connection` uses it to download the SSH remote-server binary. |
+| `dap`, `context_server` | Spread through `project` / `editor`; removing them is a large refactor. |
+| `extension`, `extension_host` | Languages, grammars and themes come through extensions. |
+| `telemetry`, `telemetry_events` | Tiny; `telemetry::event!` calls are everywhere. Events are dropped by `client`. |
+| `notifications` | Only `status_toast` is used (by `git_ui`, `project_panel`, `keymap_editor`). |
+| `edit_prediction_types`, `language_model_core`, `cloud_api_types`, `cloud_llm_client`, `zeta_prompt` | Small type crates referenced by `editor`, `settings_content` and `client`. |
+
+## Known limitations
+
+- `cargo build --workspace` / `cargo check --workspace` fail: the unlinked `collab_ui` uses
+  `title_bar::collab`, removed in Tier 2 (the other unlinked crates still compile). Build and
+  test with `-p <crate>`; `cargo build` alone builds only `zed`.
+- Cargo prints `unused workspace dependency` warnings for the unlinked crates. They are
+  harmless.
+- `git_ui` still contains the review-comment feature ("Send Review to Agent" appears only if
+  you add review comments in a branch diff); it does not pull in any removed crate.
+
+## Upgrading from upstream
+
+1. Add the upstream remote once:
+
+   ```sh
+   git remote add upstream https://github.com/zed-industries/zed.git
+   ```
+
+2. Merge (rebasing replays every fork commit and is harder to redo):
+
+   ```sh
+   git fetch upstream
+   git checkout lightweight
+   git merge upstream/main
+   ```
+
+3. Resolve conflicts:
+
+   - `assets/keymaps/**`: take upstream's version (`git checkout --theirs assets/keymaps`);
+     they are regenerated in step 5.
+   - `Cargo.lock`: take upstream's version; cargo fixes it on the next build.
+   - Deleted files (`title_bar/src/collab.rs`, `settings_ui/src/pages/*`,
+     `zed/src/reliability*`, …) modified upstream: keep them deleted (`git rm <path>`).
+   - Everything else: keep upstream's change and re-apply the removal described in this
+     file. The hot spots are `crates/zed/src/main.rs` (init list), `crates/zed/src/zed.rs`
+     (panels, status bar, toolbar), `crates/settings_ui/src/page_data.rs`,
+     `crates/git_ui/src/git_panel.rs` and `crates/title_bar/src/title_bar.rs`.
+
+4. Make it compile, then remove what upstream newly wired in:
+
+   ```sh
+   cargo check -p zed
+   cargo tree -p zed -e normal -i <crate>   # why is a removed crate back?
+   ```
+
+   Watch for init functions of removed crates that initialise a crate we keep (that is how
+   the title bar got lost: `collab_ui::init` calls `title_bar::init`). For each removed
+   crate, compare `grep -n '::init(' crates/<crate>/src/<crate>.rs` with `main.rs`.
+
+   Check for removed crates that came back:
+
+   ```sh
+   cargo tree -p zed -e normal --prefix none | awk '{print $1}' | sort -u \
+     | grep -xE 'agent.*|acp_.*|language_models?|copilot.*|edit_prediction(_ui)?|call|channel|livekit_client|audio|debugger_ui|repl|onboarding|prompt_store|web_search.*'
+   ```
+
+   This must print nothing. New upstream crates in these areas need the same treatment.
+
+5. Regenerate the keymaps:
+
+   ```sh
+   cargo build -p zed
+   ./target/debug/zed --dump-all-actions > /tmp/actions.json
+   script/lightweight-strip-keymaps /tmp/actions.json
+   script/lightweight-strip-keymaps /tmp/actions.json --check   # must print "total: 0"
+   ```
+
+   If upstream added a new AI/collab action namespace, add it to `REMOVED_NAMESPACES` in the
+   script.
+
+6. Verify:
+
+   ```sh
+   cargo check --tests -p zed -p workspace -p git_ui -p title_bar -p settings_ui \
+     -p file_finder -p language_tools -p diagnostics -p client
+   cargo test -p zed -p workspace -p git_ui -p title_bar -p settings_ui \
+     -p file_finder -p language_tools -p diagnostics -p client
+   ./target/debug/zed --user-data-dir /tmp/zed-light-test
+   ```
+
+   In the running app check: it starts without a panic in `logs/Zed.log`, the title bar shows
+   the ☰ menu and the project name / "Open Recent Project", no Sign In button,
+   Git panel commits, terminal opens, settings window shows no AI/Collaboration/Debugger
+   pages.

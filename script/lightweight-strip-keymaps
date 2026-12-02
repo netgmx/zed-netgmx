@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Remove keymap bindings for features removed in the lightweight fork.
+
+A binding is removed when its action is not registered in the built binary
+(the default keymaps are loaded with `.unwrap()`, so such a binding crashes
+Zed on startup) or when its action belongs to a removed feature namespace
+(the action still exists in `zed_actions`, but nothing handles it).
+Context blocks left without bindings are removed as well.
+
+Usage:
+    cargo run -p zed -- --dump-all-actions > /tmp/actions.json
+    script/lightweight-strip-keymaps /tmp/actions.json [--check]
+
+With --check, nothing is written and the exit code is 1 if any binding would
+be removed. See LIGHTWEIGHT.md.
+"""
+
+import glob
+import json
+import os
+import sys
+
+REMOVED_NAMESPACES = {
+    "agent",
+    "agents_sidebar",
+    "assistant",
+    "auto_update",
+    "collab",
+    "debug_panel",
+    "debugger",
+    "multi_workspace",
+}
+
+KEYMAP_GLOBS = [
+    "assets/keymaps/*.json",
+    "assets/keymaps/linux/*.json",
+    "assets/keymaps/macos/*.json",
+]
+
+
+class Parser:
+    """Minimal JSONC parser that records the source span of every value."""
+
+    def __init__(self, text):
+        self.text = text
+        self.pos = 0
+
+    def skip(self):
+        text = self.text
+        while self.pos < len(text):
+            if text[self.pos].isspace():
+                self.pos += 1
+            elif text.startswith("//", self.pos):
+                end = text.find("\n", self.pos)
+                self.pos = len(text) if end == -1 else end
+            elif text.startswith("/*", self.pos):
+                self.pos = text.index("*/", self.pos) + 2
+            else:
+                return
+
+    def value(self):
+        self.skip()
+        start = self.pos
+        char = self.text[self.pos]
+        if char == "{":
+            members = []
+            self.pos += 1
+            while True:
+                self.skip()
+                if self.text[self.pos] == "}":
+                    self.pos += 1
+                    break
+                key_start = self.pos
+                key = self.string()
+                self.skip()
+                assert self.text[self.pos] == ":", self.error("expected ':'")
+                self.pos += 1
+                member_value = self.value()
+                members.append((key, key_start, member_value))
+                self.skip()
+                if self.text[self.pos] == ",":
+                    self.pos += 1
+            return {"kind": "object", "start": start, "end": self.pos, "members": members}
+        if char == "[":
+            items = []
+            self.pos += 1
+            while True:
+                self.skip()
+                if self.text[self.pos] == "]":
+                    self.pos += 1
+                    break
+                items.append(self.value())
+                self.skip()
+                if self.text[self.pos] == ",":
+                    self.pos += 1
+            return {"kind": "array", "start": start, "end": self.pos, "items": items}
+        if char == '"':
+            return {"kind": "string", "start": start, "value": self.string(), "end": self.pos}
+        while self.pos < len(self.text) and self.text[self.pos] not in ",}] \t\r\n":
+            self.pos += 1
+        return {"kind": "literal", "start": start, "end": self.pos}
+
+    def string(self):
+        assert self.text[self.pos] == '"', self.error("expected string")
+        self.pos += 1
+        start = self.pos
+        while self.text[self.pos] != '"':
+            self.pos += 2 if self.text[self.pos] == "\\" else 1
+        value = self.text[start : self.pos]
+        self.pos += 1
+        return value
+
+    def error(self, message):
+        line = self.text.count("\n", 0, self.pos) + 1
+        return f"{message} at line {line}"
+
+
+def action_name(value):
+    if value["kind"] == "string":
+        return value["value"]
+    if value["kind"] == "array" and value["items"] and value["items"][0]["kind"] == "string":
+        return value["items"][0]["value"]
+    return None
+
+
+COMMENT_KEYWORDS = ("agent", "assistant", "collab", "copilot", "debug", "edit prediction", "zeta")
+
+
+def line_span(text, start, end):
+    """Expand [start, end) to whole lines, including a trailing comma and the
+    comment lines directly above when they talk about a removed feature."""
+    line_start = text.rfind("\n", 0, start) + 1
+    comment_start = line_start
+    while True:
+        previous_end = comment_start - 1
+        if previous_end < 0:
+            break
+        previous_start = text.rfind("\n", 0, previous_end) + 1
+        if text[previous_start:previous_end].strip().startswith("//"):
+            comment_start = previous_start
+        else:
+            break
+    # Comments above a binding often describe neighbouring bindings or the whole
+    # file, so only drop them when they mention a removed feature.
+    if any(keyword in text[comment_start:line_start].lower() for keyword in COMMENT_KEYWORDS):
+        line_start = comment_start
+    rest = end
+    while rest < len(text) and text[rest] in " \t":
+        rest += 1
+    if rest < len(text) and text[rest] == ",":
+        rest += 1
+    line_end = text.find("\n", rest)
+    line_end = len(text) if line_end == -1 else line_end + 1
+    if text[rest:line_end].strip() and not text[rest:line_end].strip().startswith("//"):
+        # Something else shares the line; only remove the value itself.
+        return start, rest
+    return line_start, line_end
+
+
+def is_removed(name, registered):
+    if name is None or name == "zed::NoAction":
+        return False
+    namespace = name.split("::", 1)[0]
+    return name not in registered or namespace in REMOVED_NAMESPACES
+
+
+def strip(text, registered):
+    root = Parser(text).value()
+    spans = []
+    removed = []
+    for block in root["items"]:
+        if block["kind"] != "object":
+            continue
+        bindings = next(
+            (value for key, _, value in block["members"] if key == "bindings"), None
+        )
+        if bindings is None or bindings["kind"] != "object":
+            continue
+        dropped = [
+            (key, key_start, value)
+            for key, key_start, value in bindings["members"]
+            if is_removed(action_name(value), registered)
+        ]
+        removed.extend((key, action_name(value)) for key, _, value in dropped)
+        if dropped and len(dropped) == len(bindings["members"]):
+            spans.append(line_span(text, block["start"], block["end"]))
+        else:
+            spans.extend(line_span(text, key_start, value["end"]) for _, key_start, value in dropped)
+    for start, end in sorted(spans, reverse=True):
+        text = text[:start] + text[end:]
+    return text, removed
+
+
+def main():
+    args = [arg for arg in sys.argv[1:] if arg != "--check"]
+    check = "--check" in sys.argv[1:]
+    if len(args) != 1:
+        print(__doc__, file=sys.stderr)
+        return 2
+    registered = set()
+    with open(args[0]) as actions_file:
+        for action in json.load(actions_file)["actions"]:
+            registered.add(action["name"])
+            registered.update(action["deprecated_aliases"])
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    total = 0
+    for pattern in KEYMAP_GLOBS:
+        for path in sorted(glob.glob(os.path.join(repo_root, pattern))):
+            with open(path) as keymap_file:
+                original = keymap_file.read()
+            stripped, removed = strip(original, registered)
+            total += len(removed)
+            if removed:
+                print(f"{os.path.relpath(path, repo_root)}: {len(removed)} binding(s)")
+                if not check:
+                    with open(path, "w") as keymap_file:
+                        keymap_file.write(stripped)
+    print(f"total: {total}")
+    return 1 if check and total else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
