@@ -7878,8 +7878,41 @@ impl GitPanel {
         if self.active_tab == tab {
             return;
         }
-        self.active_tab = tab;
         self.activation_focus_handle(cx).focus(window, cx);
+        self.switch_tab(tab, cx);
+    }
+
+    /// Shows the commit's details in the History tab with `selected_file` highlighted,
+    /// leaving focus where it is. Does nothing for a repository the panel isn't showing.
+    pub(crate) fn show_commit_in_history(
+        &mut self,
+        sha: Oid,
+        repository: &Entity<Repository>,
+        selected_file: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_repository.as_ref() != Some(repository) {
+            return;
+        }
+        self.switch_tab(GitPanelTab::History, cx);
+        if self
+            .history_detail
+            .as_ref()
+            .is_none_or(|detail| detail.sha != sha)
+        {
+            self.open_history_commit_detail(sha, cx);
+        }
+        if let Some(detail) = self.history_detail.as_mut() {
+            detail.selected_file = selected_file;
+        }
+        cx.notify();
+    }
+
+    fn switch_tab(&mut self, tab: GitPanelTab, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.active_tab = tab;
         match tab {
             GitPanelTab::History => {
                 self.cancel_pending_branch_changes();
@@ -8147,6 +8180,9 @@ impl GitPanel {
                                                 )
                                             },
                                         )
+                                        .when(index % 2 == 1, |this| {
+                                            this.bg(cx.theme().colors().text.opacity(0.05))
+                                        })
                                         .when_else(
                                             is_active,
                                             |this| this.bg(cx.theme().colors().element_selected),
@@ -11622,6 +11658,36 @@ mod tests {
                 .history_detail
                 .as_ref()
                 .expect("opening a file should keep the details open");
+            assert_eq!(detail.selected_file, Some(0));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_show_commit_in_history_opens_its_details(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (mut test, [_, middle_sha, _]) = history_panel_with_commits(cx).await;
+        test.panel.update_in(&mut test.cx, |panel, window, cx| {
+            panel.activate_changes_tab(&ActivateChangesTab, window, cx);
+        });
+        test.cx.run_until_parked();
+
+        test.panel.update(&mut test.cx, |panel, cx| {
+            let repository = panel
+                .active_repository
+                .clone()
+                .expect("panel should have a repository");
+            panel.show_commit_in_history(middle_sha, &repository, Some(0), cx);
+        });
+        test.cx.run_until_parked();
+
+        test.panel.read_with(&test.cx, |panel, _| {
+            assert_eq!(panel.active_tab, GitPanelTab::History);
+            let detail = panel
+                .history_detail
+                .as_ref()
+                .expect("the commit's details should be open");
+            assert_eq!(detail.sha, middle_sha);
             assert_eq!(detail.selected_file, Some(0));
         });
     }

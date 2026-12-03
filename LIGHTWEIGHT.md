@@ -126,6 +126,8 @@ Tests that exercise behaviour the fork switches off are kept but marked
 Upstream opens a commit diff tab with every changed file when a commit is clicked in the
 History tab. Here:
 
+- History rows alternate their background (odd rows get the 5% text tint that striped
+  tables use).
 - Clicking a commit (or Enter) switches the History tab to a detail view: a back button
   (Escape also works), the commit message, author and date, and the list of changed files
   (up/down and Enter work in that list).
@@ -137,6 +139,20 @@ History tab. Here:
   diff shows the file name, its directory and the short SHA, up/down arrows that jump to
   the previous or next change, and an "Open File" button that opens the file's current
   version in a new tab. The button is disabled when the file no longer exists.
+- Every other place that opens one file of a commit uses the same view:
+  `CommitView::open` passes its options through `showing_single_file_whole`, which turns
+  on `full_file` whenever there is a `file_filter`. A commit opened for a file it changed
+  (`reveal_file`: blame, commit tooltips, the Git Graph of a file's history) shows only
+  that file. Clicking a file in the Git Graph's commit details is covered as well.
+- Opening a whole commit (Git Graph double click, "View Diff", `git show`, blame of a file
+  the commit didn't change) shows its first file the same way, and opens the Git panel's
+  History tab on that commit's details with that file selected, so the other files are
+  one click away (`GitPanel::show_commit_in_history`, only when the panel shows the
+  commit's repository). Stashes are still shown whole.
+- Single-file diffs open with the cursor on the first change, scrolled to the centre
+  (`select_first_change` in `commit_view.rs`). `SoloDiffView` uses it as well, replacing
+  upstream's `go_to_hunk_before_or_after_position` call, which skipped a change on the
+  first line.
 
 Code:
 

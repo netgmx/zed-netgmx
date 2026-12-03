@@ -6,7 +6,7 @@ use editor::{
     SelectionEffects, SplittableEditor,
     display_map::{Block, DisplayRow, ToDisplayPoint},
     hover_markdown_style, multibuffer_context_lines,
-    scroll::ScrollAnchor,
+    scroll::{Autoscroll, ScrollAnchor},
 };
 use futures_lite::future::yield_now;
 use git::repository::{CommitDetails, RepoPath};
@@ -183,6 +183,30 @@ impl Addon for CommitDiffAddon {
 
 const FILE_NAMESPACE_SORT_PREFIX: u64 = 1;
 
+/// Places the cursor on the first changed line and scrolls it into view.
+pub(crate) fn select_first_change(
+    editor: &mut Editor,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    let first_change_row = editor
+        .buffer()
+        .read(cx)
+        .snapshot(cx)
+        .diff_hunks()
+        .next()
+        .map(|hunk| hunk.row_range.start.0);
+    if let Some(row) = first_change_row {
+        let destination = language::Point::new(row, 0);
+        editor.change_selections(
+            SelectionEffects::scroll(Autoscroll::center()).nav_history(false),
+            window,
+            cx,
+            |selections| selections.select_ranges([destination..destination]),
+        );
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct CommitViewOptions {
     /// The zero-based stash index when displaying a stash instead of a regular
@@ -201,6 +225,32 @@ pub struct CommitViewOptions {
     /// Shows each file's whole contents instead of only the changed hunks, and
     /// always lays the diff out side by side.
     pub full_file: bool,
+}
+
+impl CommitViewOptions {
+    /// The lightweight fork shows a single file of a commit as the whole file side
+    /// by side, wherever it is opened from. A commit opened for a file that it
+    /// changed (from blame, a commit tooltip or a file's history) shows only that
+    /// file; any other commit shows its first file, and the Git panel lists the
+    /// rest. Stashes are still shown whole.
+    fn showing_single_file_whole(mut self, commit_diff: &CommitDiff) -> Self {
+        if self.file_filter.is_none()
+            && let Some(reveal_file) = self.reveal_file.as_ref()
+            && commit_diff
+                .files
+                .iter()
+                .any(|file| &file.path == reveal_file)
+        {
+            self.file_filter = Some(reveal_file.clone());
+        }
+        if self.file_filter.is_none() && self.stash.is_none() {
+            self.file_filter = commit_diff.files.first().map(|file| file.path.clone());
+        }
+        if self.file_filter.is_some() {
+            self.full_file = true;
+        }
+        self
+    }
 }
 
 impl CommitView {
@@ -259,6 +309,19 @@ impl CommitView {
                 let mut commit_diff = commit_diff.log_err()?;
                 let commit_details = commit_details.log_err()?;
 
+                let opens_whole_commit = options.file_filter.is_none() && options.stash.is_none();
+                let options = options.showing_single_file_whole(&commit_diff);
+                let shown_file_index = options
+                    .file_filter
+                    .as_ref()
+                    .filter(|_| opens_whole_commit)
+                    .and_then(|shown_file| {
+                        commit_diff
+                            .files
+                            .iter()
+                            .position(|file| &file.path == shown_file)
+                    });
+
                 // Filter to specific file if requested
                 if let Some(ref filter_path) = options.file_filter {
                     commit_diff.files.retain(|f| &f.path == filter_path);
@@ -274,7 +337,7 @@ impl CommitView {
                             CommitView::new(
                                 commit_details,
                                 commit_diff,
-                                repo,
+                                repo.clone(),
                                 project.clone(),
                                 workspace_entity,
                                 options,
@@ -309,7 +372,24 @@ impl CommitView {
                             } else {
                                 pane.add_item(Box::new(commit_view), true, true, None, window, cx);
                             }
-                        })
+                        });
+
+                        // The rest of a whole commit's files are listed in the Git panel.
+                        if let Some(shown_file_index) = shown_file_index
+                            && let Ok(sha) = commit_sha.parse::<git::Oid>()
+                        {
+                            workspace.open_panel::<GitPanel>(window, cx);
+                            if let Some(git_panel) = workspace.panel::<GitPanel>(cx) {
+                                git_panel.update(cx, |git_panel, cx| {
+                                    git_panel.show_commit_in_history(
+                                        sha,
+                                        &repo,
+                                        Some(shown_file_index),
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
                     })
                     .log_err()
             })
@@ -442,15 +522,19 @@ impl CommitView {
                 file_statuses.insert(buffer_id, file_status);
             }
 
-            this.update_in(cx, |this, _window, cx| {
+            this.update_in(cx, |this, window, cx| {
                 let commit_view = cx.weak_entity();
+                let shows_single_file = this.shown_single_file().is_some();
 
                 this.editor.update(cx, |editor, cx| {
-                    editor.rhs_editor().update(cx, |editor, _cx| {
+                    editor.rhs_editor().update(cx, |editor, cx| {
                         editor.register_addon(CommitDiffAddon {
                             file_statuses,
                             commit_view,
                         });
+                        if shows_single_file {
+                            select_first_change(editor, window, cx);
+                        }
                     });
                 });
             })?;
@@ -1869,6 +1953,7 @@ mod tests {
     use gpui::{EmptyView, TestAppContext, UpdateGlobal, VisualTestContext};
     use indoc::indoc;
     use language::{Language, LanguageConfig, LanguageMatcher, markdown_lang};
+    use multi_buffer::ToPoint as _;
     use project::FakeFs;
     use serde_json::json;
     use settings::SettingsStore;
@@ -2144,7 +2229,7 @@ mod tests {
     async fn excerpt_rows_for_single_file_commit(
         full_file: bool,
         cx: &mut TestAppContext,
-    ) -> (Vec<std::ops::Range<u32>>, bool, bool) {
+    ) -> (Vec<std::ops::Range<u32>>, bool, bool, u32) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -2233,14 +2318,28 @@ mod tests {
                     range.start.row..range.end.row
                 })
                 .collect();
-            let shows_file_headers = multi_buffer.snapshot(cx).show_headers();
-            (rows, splittable_editor.is_split(), shows_file_headers)
+            let multi_buffer_snapshot = multi_buffer.snapshot(cx);
+            let shows_file_headers = multi_buffer_snapshot.show_headers();
+            let cursor_row = splittable_editor
+                .rhs_editor()
+                .read(cx)
+                .selections
+                .newest_anchor()
+                .head()
+                .to_point(&multi_buffer_snapshot)
+                .row;
+            (
+                rows,
+                splittable_editor.is_split(),
+                shows_file_headers,
+                cursor_row,
+            )
         })
     }
 
     #[gpui::test]
     async fn test_full_file_option_shows_whole_file_side_by_side(cx: &mut TestAppContext) {
-        let (rows, is_split, shows_file_headers) =
+        let (rows, is_split, shows_file_headers, cursor_row) =
             excerpt_rows_for_single_file_commit(true, cx).await;
         assert_eq!(rows, vec![0..200], "the whole file should be one excerpt");
         assert!(is_split, "a full-file view should be side by side");
@@ -2248,11 +2347,66 @@ mod tests {
             !shows_file_headers,
             "a single whole file should not have a foldable file header"
         );
+        assert_eq!(
+            cursor_row, 100,
+            "the cursor should start on the first change"
+        );
+    }
+
+    #[test]
+    fn test_single_file_of_a_commit_is_shown_whole() {
+        let repo_path = |path: &str| RepoPath::new(path).expect("should be valid repository path");
+        let changed_file = |path: &str| CommitFile {
+            path: repo_path(path),
+            old_text: Some("old\n".into()),
+            new_text: Some("new\n".into()),
+            is_binary: false,
+        };
+        let commit_diff = CommitDiff {
+            files: vec![changed_file("a.txt"), changed_file("c.txt")],
+            is_shallow_boundary: false,
+        };
+
+        let whole_commit = CommitViewOptions::default().showing_single_file_whole(&commit_diff);
+        assert_eq!(whole_commit.file_filter, Some(repo_path("a.txt")));
+        assert!(whole_commit.full_file);
+
+        let filtered = CommitViewOptions {
+            file_filter: Some(repo_path("c.txt")),
+            ..Default::default()
+        }
+        .showing_single_file_whole(&commit_diff);
+        assert_eq!(filtered.file_filter, Some(repo_path("c.txt")));
+        assert!(filtered.full_file);
+
+        let revealed = CommitViewOptions {
+            reveal_file: Some(repo_path("c.txt")),
+            ..Default::default()
+        }
+        .showing_single_file_whole(&commit_diff);
+        assert_eq!(revealed.file_filter, Some(repo_path("c.txt")));
+        assert!(revealed.full_file);
+
+        let revealed_but_unchanged = CommitViewOptions {
+            reveal_file: Some(repo_path("b.txt")),
+            ..Default::default()
+        }
+        .showing_single_file_whole(&commit_diff);
+        assert_eq!(revealed_but_unchanged.file_filter, Some(repo_path("a.txt")));
+        assert!(revealed_but_unchanged.full_file);
+
+        let stash = CommitViewOptions {
+            stash: Some(0),
+            ..Default::default()
+        }
+        .showing_single_file_whole(&commit_diff);
+        assert_eq!(stash.file_filter, None);
+        assert!(!stash.full_file);
     }
 
     #[gpui::test]
     async fn test_without_full_file_option_shows_only_changed_hunks(cx: &mut TestAppContext) {
-        let (rows, _, shows_file_headers) = excerpt_rows_for_single_file_commit(false, cx).await;
+        let (rows, _, shows_file_headers, _) = excerpt_rows_for_single_file_commit(false, cx).await;
         assert!(shows_file_headers);
         assert_eq!(rows.len(), 1);
         let row_range = &rows[0];

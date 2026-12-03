@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
-    DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
+    DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Editor, EditorEvent,
     EditorSettings, SplittableEditor, ToggleSplitDiff,
     actions::{GoToHunk, GoToPreviousHunk},
     file_status_label_color,
@@ -212,15 +212,9 @@ impl SoloDiffView {
                 editor.set_read_only(is_read_only);
                 editor.set_should_serialize(false, cx);
                 editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
-                let snapshot = editor.snapshot(window, cx);
-                editor.go_to_hunk_before_or_after_position(
-                    &snapshot,
-                    language::Point::new(0, 0),
-                    Direction::Next,
-                    true,
-                    window,
-                    cx,
-                );
+                // Upstream searches for the next hunk after the first line, which skips
+                // a change on the first line itself.
+                crate::commit_view::select_first_change(editor, window, cx);
             });
             editor
         });
