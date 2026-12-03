@@ -163,6 +163,13 @@ the project diff with all changed files. `SoloDiffGitToolbar` (`solo_diff_view.r
 an "Open File" button next to its previous/next change arrows; this view already had no
 file header.
 
+### Project panel on the left
+
+`assets/settings/default.json` sets `project_panel.dock` to `left` (upstream: `right`), so
+the project panel is on the left and the Git panel stays on the right (its upstream
+default). `test_focus_follows_mouse_into_blank_area` in
+`crates/project_panel/src/project_panel_tests.rs` hovers the left side of the window to match.
+
 ## Portable AppImage
 
 `script/lightweight-appimage` builds a single-file `target/appimage/Zed-<version>-<commit>-x86_64.AppImage`
