@@ -133,6 +133,10 @@ History tab. Here:
   not only the changed hunks.
   The scrollbar marks the changed parts in the version-control colours (added, modified,
   deleted), as in a normal file editor; the `scrollbar.git_diff` setting turns this off.
+- That view has no commit header and no foldable file header. A single flat bar above the
+  diff shows the file name, its directory and the short SHA, up/down arrows that jump to
+  the previous or next change, and an "Open File" button that opens the file's current
+  version in a new tab. The button is disabled when the file no longer exists.
 
 Code:
 
@@ -141,7 +145,9 @@ Code:
   `cancel`, `select_next`, `select_previous` and `open_diff`.
 - `crates/git_ui/src/commit_view.rs`: the `full_file` option of `CommitViewOptions`
   (one excerpt per file covering the whole file, always split, scrollbar diff markers
-  enabled through `set_allow_git_diff_scrollbar_markers`).
+  enabled through `set_allow_git_diff_scrollbar_markers`). With `full_file` and a
+  `file_filter`, the multibuffer is built `without_headers` and `render_single_file_bar`
+  replaces `render_header`.
 
 When merging upstream, conflicts here are most likely in `render_commit_history` (the
 commit row's `on_click`) and in `CommitViewOptions` constructors.
@@ -153,7 +159,9 @@ commit row's `on_click`) and in `CommitViewOptions` constructors.
 that file, whole and side by side, with the changes marked on the scrollbar: the same view
 as a file in the History tab's commit details. This relies on the upstream defaults
 `diff_view_style: "split"` and `file_diff.show_full_file: true`. A double click still opens
-the project diff with all changed files.
+the project diff with all changed files. `SoloDiffGitToolbar` (`solo_diff_view.rs`) gains
+an "Open File" button next to its previous/next change arrows; this view already had no
+file header.
 
 ## Portable AppImage
 

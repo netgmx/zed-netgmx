@@ -335,7 +335,13 @@ impl CommitView {
         let language_registry = project.read(cx).languages().clone();
         let is_shallow_boundary = commit_diff.is_shallow_boundary;
         let multibuffer = cx.new(|cx| {
-            let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
+            // A single whole file is named by the bar above the editor, so it needs no
+            // file header, whose only other use is folding the file away.
+            let mut multibuffer = if full_file && file_filter.is_some() {
+                MultiBuffer::without_headers(Capability::ReadOnly)
+            } else {
+                MultiBuffer::new(Capability::ReadOnly)
+            };
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer
         });
@@ -824,6 +830,154 @@ impl CommitView {
         )
         .size(size)
         .render(window, cx)
+    }
+
+    fn shown_single_file(&self) -> Option<&RepoPath> {
+        self.file_filter.as_ref().filter(|_| self.full_file)
+    }
+
+    fn shown_file_project_path(&self, cx: &App) -> Option<ProjectPath> {
+        let repo_path = self.shown_single_file()?;
+        let project_path = self
+            .repository
+            .read(cx)
+            .repo_path_to_project_path(repo_path, cx)?;
+        self.project
+            .read(cx)
+            .entry_for_path(&project_path, cx)
+            .map(|_| project_path)
+    }
+
+    fn open_shown_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_path) = self.shown_file_project_path(cx) else {
+            return;
+        };
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .open_path_preview(project_path, None, true, false, true, window, cx)
+                    .detach_and_log_err(cx);
+            })
+            .log_err();
+    }
+
+    fn go_to_hunk(&self, action: Box<dyn gpui::Action>, window: &mut Window, cx: &mut App) {
+        self.focus_handle(cx).focus(window, cx);
+        // Dispatch once focus has moved, so the action reaches the editor.
+        cx.defer(move |cx| cx.dispatch_action(action.as_ref()));
+    }
+
+    fn render_single_file_bar(
+        &self,
+        repo_path: &RepoPath,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let path_style = PathStyle::local();
+        let file_name = repo_path
+            .file_name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| repo_path.display(path_style).to_string());
+        let directory = repo_path
+            .parent()
+            .map(|parent| parent.display(path_style).to_string())
+            .filter(|parent| !parent.is_empty());
+        let short_sha = self
+            .commit
+            .sha
+            .get(0..git::SHORT_SHA_LENGTH)
+            .unwrap_or(&self.commit.sha)
+            .to_string();
+        let has_hunks = self
+            .multibuffer
+            .read(cx)
+            .snapshot(cx)
+            .diff_hunks()
+            .next()
+            .is_some();
+        let can_open_file = self.shown_file_project_path(cx).is_some();
+        let focus_handle = self.focus_handle(cx);
+
+        h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .justify_between()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(Label::new(file_name).truncate())
+                    .when_some(directory, |this, directory| {
+                        this.child(
+                            Label::new(directory)
+                                .color(Color::Muted)
+                                .size(LabelSize::Small)
+                                .truncate(),
+                        )
+                    })
+                    .child(
+                        Label::new(short_sha)
+                            .color(Color::Muted)
+                            .size(LabelSize::Small)
+                            .buffer_font(cx),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .child(
+                        IconButton::new("single-file-previous-change", IconName::ArrowUp)
+                            .icon_size(IconSize::Small)
+                            .disabled(!has_hunks)
+                            .tooltip(Tooltip::for_action_title_in(
+                                "Go to Previous Change",
+                                &editor::actions::GoToPreviousHunk,
+                                &focus_handle,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.go_to_hunk(
+                                    Box::new(editor::actions::GoToPreviousHunk),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        IconButton::new("single-file-next-change", IconName::ArrowDown)
+                            .icon_size(IconSize::Small)
+                            .disabled(!has_hunks)
+                            .tooltip(Tooltip::for_action_title_in(
+                                "Go to Next Change",
+                                &editor::actions::GoToHunk,
+                                &focus_handle,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.go_to_hunk(Box::new(editor::actions::GoToHunk), window, cx);
+                            })),
+                    )
+                    .child(Divider::vertical())
+                    .child(
+                        Button::new("single-file-open", "Open File")
+                            .start_icon(
+                                Icon::new(IconName::ArrowUpRight)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .disabled(!can_open_file)
+                            .tooltip(Tooltip::text(if can_open_file {
+                                "Open the File in a New Tab"
+                            } else {
+                                "The File No Longer Exists in the Project"
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_shown_file(window, cx);
+                            })),
+                    ),
+            )
     }
 
     fn calculate_changed_lines(&self, cx: &App) -> (u32, u32) {
@@ -1565,7 +1719,10 @@ impl Render for CommitView {
             .on_action(cx.listener(Self::open_file_at_head_action))
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .child(self.render_header(window, cx))
+            .map(|this| match self.shown_single_file().cloned() {
+                Some(repo_path) => this.child(self.render_single_file_bar(&repo_path, cx)),
+                None => this.child(self.render_header(window, cx)),
+            })
             .when(
                 !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),
                 |this| this.child(div().flex_grow(1.).child(self.editor.clone())),
@@ -1987,7 +2144,7 @@ mod tests {
     async fn excerpt_rows_for_single_file_commit(
         full_file: bool,
         cx: &mut TestAppContext,
-    ) -> (Vec<std::ops::Range<u32>>, bool) {
+    ) -> (Vec<std::ops::Range<u32>>, bool, bool) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -2076,20 +2233,27 @@ mod tests {
                     range.start.row..range.end.row
                 })
                 .collect();
-            (rows, splittable_editor.is_split())
+            let shows_file_headers = multi_buffer.snapshot(cx).show_headers();
+            (rows, splittable_editor.is_split(), shows_file_headers)
         })
     }
 
     #[gpui::test]
     async fn test_full_file_option_shows_whole_file_side_by_side(cx: &mut TestAppContext) {
-        let (rows, is_split) = excerpt_rows_for_single_file_commit(true, cx).await;
+        let (rows, is_split, shows_file_headers) =
+            excerpt_rows_for_single_file_commit(true, cx).await;
         assert_eq!(rows, vec![0..200], "the whole file should be one excerpt");
         assert!(is_split, "a full-file view should be side by side");
+        assert!(
+            !shows_file_headers,
+            "a single whole file should not have a foldable file header"
+        );
     }
 
     #[gpui::test]
     async fn test_without_full_file_option_shows_only_changed_hunks(cx: &mut TestAppContext) {
-        let (rows, _) = excerpt_rows_for_single_file_commit(false, cx).await;
+        let (rows, _, shows_file_headers) = excerpt_rows_for_single_file_commit(false, cx).await;
+        assert!(shows_file_headers);
         assert_eq!(rows.len(), 1);
         let row_range = &rows[0];
         assert!(

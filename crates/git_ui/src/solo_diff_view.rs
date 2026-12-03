@@ -34,7 +34,10 @@ use std::{
     sync::Arc,
 };
 use ui::{ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
-use util::paths::{PathExt as _, PathStyle};
+use util::{
+    ResultExt as _,
+    paths::{PathExt as _, PathStyle},
+};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
@@ -386,6 +389,30 @@ impl SoloDiffView {
             worktree_id: file.worktree_id(cx),
             path: file.path().clone(),
         })
+    }
+
+    fn file_on_disk_project_path(&self, cx: &App) -> Option<ProjectPath> {
+        let main_buffer = &self.loaded_diff_buffer.main_buffer;
+        let exists_on_disk = main_buffer
+            .read(cx)
+            .file()
+            .is_some_and(|file| file.disk_state().exists());
+        exists_on_disk
+            .then(|| Self::buffer_project_path(main_buffer, cx))
+            .flatten()
+    }
+
+    fn open_file(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_path) = self.file_on_disk_project_path(cx) else {
+            return;
+        };
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .open_path_preview(project_path, None, true, false, true, window, cx)
+                    .detach_and_log_err(cx);
+            })
+            .log_err();
     }
 
     fn button_states(&self, cx: &App) -> SoloDiffButtonStates {
@@ -1254,6 +1281,19 @@ impl Render for SoloDiffGitToolbar {
                             ))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dispatch_action(&GoToHunk, window, cx)
+                            })),
+                    )
+                    .child(
+                        IconButton::new("open-file", IconName::ArrowUpRight)
+                            .icon_size(IconSize::Small)
+                            .disabled(solo_diff.file_on_disk_project_path(cx).is_none())
+                            .tooltip(Tooltip::text("Open the File in a New Tab"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(solo_diff) = this.solo_diff() {
+                                    solo_diff.update(cx, |solo_diff, cx| {
+                                        solo_diff.open_file(window, cx)
+                                    });
+                                }
                             })),
                     ),
             )
