@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Build the lightweight fork as a single-file AppImage that runs on older Linux
+# distributions.
+#
+# The build runs in an Ubuntu 20.04 container (glibc 2.31, the same base as the
+# official Linux releases), so the result runs on any x86_64 distribution with
+# glibc 2.31 or newer. It reuses script/bundle-linux and repackages its output.
+#
+# Usage:
+#     script/lightweight-appimage
+#
+# Output: target/appimage/Zed-<version>-<commit>-x86_64.AppImage
+#
+# Requires podman (or docker, via CONTAINER_ENGINE=docker). The Rust toolchain,
+# cargo cache and build output are kept in $ZED_APPIMAGE_CACHE (default
+# ~/.cache/zed-lightweight-appimage), so later builds are incremental. See
+# LIGHTWEIGHT.md.
+
+set -euo pipefail
+
+image="zed-lightweight-appimage-builder:ubuntu-20.04"
+
+build_image() {
+    local context_dir
+    context_dir="$(mktemp -d)"
+    "$container_engine" build --tag "$image" --file - "$context_dir" <<'CONTAINERFILE'
+FROM docker.io/library/ubuntu:20.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl gnupg lsb-release software-properties-common \
+    && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+        | gpg --dearmor -o /etc/apt/trusted.gpg.d/apt.llvm.org.gpg \
+    && echo "deb http://apt.llvm.org/focal/ llvm-toolchain-focal-18 main" \
+        > /etc/apt/sources.list.d/llvm-18.list \
+    && add-apt-repository -y ppa:ubuntu-toolchain-r/test \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential gcc g++ make cmake pkg-config git jq gettext-base file \
+        clang-18 lld-18 libstdc++-11-dev \
+        libasound2-dev libfontconfig-dev libgit2-dev libglib2.0-dev libssl-dev \
+        libva-dev libvulkan1 libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev \
+        libzstd-dev libsqlite3-dev elfutils musl-tools musl-dev \
+    && rm -rf /var/lib/apt/lists/*
+# Ubuntu 20.04's CMake 3.16 is too old for wasmtime's build (`file(CONFIGURE)` needs 3.18).
+ARG CMAKE_VERSION=3.30.4
+RUN curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" \
+        | tar -xz --strip-components=1 -C /usr/local
+CONTAINERFILE
+    rmdir "$context_dir"
+}
+
+run_in_container() {
+    local repo_root cache_dir
+    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    cache_dir="${ZED_APPIMAGE_CACHE:-$HOME/.cache/zed-lightweight-appimage}"
+    mkdir -p "$cache_dir"/{cargo,rustup,target,tools} "$repo_root/target/appimage"
+
+    # Disabling SELinux labelling avoids relabelling the repository on the host.
+    "$container_engine" run --rm \
+        --security-opt label=disable \
+        --volume "$repo_root:/zed" \
+        --volume "$cache_dir/cargo:/cache/cargo" \
+        --volume "$cache_dir/rustup:/cache/rustup" \
+        --volume "$cache_dir/target:/cache/target" \
+        --volume "$cache_dir/tools:/cache/tools" \
+        --env CARGO_HOME=/cache/cargo \
+        --env RUSTUP_HOME=/cache/rustup \
+        --env CARGO_TARGET_DIR=/cache/target \
+        --env CARGO_INCREMENTAL=0 \
+        --workdir /zed \
+        "$image" \
+        /zed/script/lightweight-appimage --inside-container
+}
+
+build_appimage_inside_container() {
+    export PATH="$CARGO_HOME/bin:$PATH"
+    if ! command -v rustup >/dev/null; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --default-toolchain none
+    fi
+    # rust-toolchain.toml pins the toolchain; `rustup show` installs it.
+    rustup show active-toolchain || rustup toolchain install
+    rustup component add llvm-tools
+    # bundle-linux needs an llvm-objcopy that understands the sections the pinned
+    # rustc emits; the toolchain's own copy always does.
+    local llvm_tools_dir
+    llvm_tools_dir="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
+    export PATH="$llvm_tools_dir:$PATH"
+
+    git config --global --add safe.directory /zed
+
+    CC=clang-18 CXX=clang++-18 LLD=/usr/bin/ld.lld-18 script/bundle-linux --skip-sentry
+
+    local channel suffix app_dir_name version commit arch
+    channel="$(<crates/zed/RELEASE_CHANNEL)"
+    suffix=""
+    if [[ "$channel" != "stable" ]]; then
+        suffix="-$channel"
+    fi
+    app_dir_name="zed$suffix.app"
+    version="$(script/get-crate-version zed)"
+    commit="$(git rev-parse --short HEAD)"
+    arch="$(uname -m)"
+
+    local app_dir
+    # Global, not local: the EXIT trap runs after this function has returned.
+    work_dir="$(mktemp -d)"
+    trap 'rm -rf "$work_dir"' EXIT
+    tar -xzf "$CARGO_TARGET_DIR/release/zed-linux-$arch.tar.gz" -C "$work_dir"
+    app_dir="$work_dir/AppDir"
+    mv "$work_dir/$app_dir_name" "$app_dir"
+
+    # Start the editor binary itself: the `bin/zed` CLI hands off to it and exits,
+    # and an AppImage is unmounted as soon as its entry process exits.
+    cat > "$app_dir/AppRun" <<'APPRUN'
+#!/bin/sh
+here="$(dirname "$(readlink -f "$0")")"
+exec "$here/libexec/zed-editor" "$@"
+APPRUN
+    chmod +x "$app_dir/AppRun"
+
+    local desktop_file
+    desktop_file="$(find "$app_dir/share/applications" -name '*.desktop' | head -n 1)"
+    sed -e 's/^TryExec=.*//' "$desktop_file" > "$app_dir/zed.desktop"
+    cp "$app_dir/share/icons/hicolor/512x512/apps/zed.png" "$app_dir/zed.png"
+    ln -sf zed.png "$app_dir/.DirIcon"
+
+    local appimagetool="/cache/tools/appimagetool-$arch.AppImage"
+    if [[ ! -x "$appimagetool" ]]; then
+        curl -fL --retry 3 -o "$appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$arch.AppImage"
+        chmod +x "$appimagetool"
+    fi
+
+    local output="/zed/target/appimage/Zed-$version-$commit-$arch.AppImage"
+    rm -f "$output"
+    # The container has no FUSE, so appimagetool runs from an extracted copy.
+    APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$arch" "$appimagetool" --no-appstream "$app_dir" "$output"
+    echo "Built $output"
+}
+
+if [[ "${1:-}" == "--inside-container" ]]; then
+    build_appimage_inside_container
+    exit 0
+fi
+
+if [[ $# -gt 0 ]]; then
+    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+    exit 1
+fi
+
+container_engine="${CONTAINER_ENGINE:-podman}"
+build_image
+run_in_container

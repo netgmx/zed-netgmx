@@ -155,6 +155,27 @@ as a file in the History tab's commit details. This relies on the upstream defau
 `diff_view_style: "split"` and `file_diff.show_full_file: true`. A double click still opens
 the project diff with all changed files.
 
+## Portable AppImage
+
+`script/lightweight-appimage` builds a single-file `target/appimage/Zed-<version>-<commit>-x86_64.AppImage`
+that runs on x86_64 distributions with glibc 2.31 or newer (Ubuntu 20.04, Debian 11,
+Fedora 32 and later).
+
+- It builds in an Ubuntu 20.04 container with Podman (`CONTAINER_ENGINE=docker` for
+  Docker), the same base system and clang 18 as the official Linux releases. Building
+  directly on a new distribution would make the binary require that distribution's glibc.
+- Inside the container it runs the standard `script/bundle-linux --skip-sentry` and
+  repackages the resulting `zed-dev.app` with `appimagetool`. The AppImage's `AppRun`
+  starts `libexec/zed-editor` directly, because the `bin/zed` CLI exits after launching
+  the editor and an AppImage is unmounted when its entry process exits.
+- The Rust toolchain, cargo cache, build output and `appimagetool` are kept in
+  `~/.cache/zed-lightweight-appimage` (`ZED_APPIMAGE_CACHE`), so `target/` is untouched and
+  later builds are incremental.
+
+Running the AppImage needs FUSE 2 (`libfuse2` / `fuse-libs`) on the target computer, or start
+it with `--appimage-extract-and-run`. It uses its own settings directory only if started with
+`--user-data-dir`.
+
 ## Behaviour changes to be aware of
 
 - No sign-in, ever: no automatic sign-in on startup and no Sign In button. `client::Client`
