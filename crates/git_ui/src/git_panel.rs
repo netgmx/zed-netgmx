@@ -140,6 +140,8 @@ actions!(
         SetSortByPath,
         /// Sorts entries by name.
         SetSortByName,
+        /// Sorts entries by modification date, most recent first.
+        SetSortByModified,
         /// Disables grouping entries by status.
         SetGroupByNone,
         /// Groups entries by status.
@@ -478,6 +480,20 @@ fn git_panel_view_options_menu(
                                         ..state
                                     });
                                     window.dispatch_action(Box::new(SetSortByName), cx);
+                                }
+                            })
+                    })
+                    .item({
+                        let view_options_menu_state = view_options_menu_state.clone();
+                        ContextMenuEntry::new("Date Modified")
+                            .toggle(IconPosition::End, state.sort_by == GitPanelSortBy::Modified)
+                            .handler(move |window, cx| {
+                                if !state.tree_view {
+                                    view_options_menu_state.set(GitPanelViewOptionsMenuState {
+                                        sort_by: GitPanelSortBy::Modified,
+                                        ..state
+                                    });
+                                    window.dispatch_action(Box::new(SetSortByModified), cx);
                                 }
                             })
                     })
@@ -5181,6 +5197,24 @@ impl GitPanel {
         }
     }
 
+    fn set_sort_by_modified(
+        &mut self,
+        _: &SetSortByModified,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            let workspace = workspace.read(cx);
+            let fs = workspace.app_state().fs.clone();
+            cx.update_global::<SettingsStore, _>(|store, _cx| {
+                store.update_settings_file(fs, move |settings, _cx| {
+                    settings.git_panel.get_or_insert_default().sort_by =
+                        Some(GitPanelSortBy::Modified);
+                });
+            });
+        }
+    }
+
     fn set_group_by_none(&mut self, _: &SetGroupByNone, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(workspace) = self.workspace.upgrade() {
             let workspace = workspace.read(cx);
@@ -5736,6 +5770,12 @@ impl GitPanel {
         let mut branch_entries = self.branch_status_entries(cx);
 
         if !is_tree_view {
+            let project = self.project.read(cx);
+            let modified_time = |repo_path: &RepoPath| {
+                let project_path = repo.repo_path_to_project_path(repo_path, cx)?;
+                let mtime = project.entry_for_path(&project_path, cx)?.mtime?;
+                Some(mtime.timestamp_for_user())
+            };
             let sort_entries = |entries: &mut Vec<GitStatusEntry>| match sort_by {
                 GitPanelSortBy::Path => entries.sort_by(|a, b| a.repo_path.cmp(&b.repo_path)),
                 GitPanelSortBy::Name => entries.sort_by(|a, b| {
@@ -5743,6 +5783,13 @@ impl GitPanel {
                         .file_name()
                         .cmp(&b.repo_path.file_name())
                         .then_with(|| a.repo_path.cmp(&b.repo_path))
+                }),
+                // Deleted files have no modification time and sort last.
+                GitPanelSortBy::Modified => entries.sort_by_cached_key(|entry| {
+                    (
+                        std::cmp::Reverse(modified_time(&entry.repo_path)),
+                        entry.repo_path.clone(),
+                    )
                 }),
             };
 
@@ -8794,13 +8841,13 @@ impl GitPanel {
                         } else {
                             IconName::ChevronDown
                         })
-                        .size(IconSize::XSmall)
+                        .size(IconSize::Small)
                         .color(Color::Muted),
                     )
                     .child(
                         Label::new(header.title())
-                            .color(Color::Muted)
-                            .size(LabelSize::Small),
+                            .size(LabelSize::Default)
+                            .weight(gpui::FontWeight::SEMIBOLD),
                     ),
             )
             .when(file_count > 0, |this| {
@@ -9938,6 +9985,7 @@ impl Render for GitPanel {
             })
             .on_action(cx.listener(Self::set_sort_by_path))
             .on_action(cx.listener(Self::set_sort_by_name))
+            .on_action(cx.listener(Self::set_sort_by_modified))
             .on_action(cx.listener(Self::set_group_by_none))
             .on_action(cx.listener(Self::set_group_by_status))
             .on_action(cx.listener(Self::set_group_by_staging))

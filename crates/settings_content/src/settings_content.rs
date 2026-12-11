@@ -910,6 +910,8 @@ pub enum GitPanelSortBy {
     #[default]
     Path,
     Name,
+    /// Most recently modified files first.
+    Modified,
 }
 
 #[derive(

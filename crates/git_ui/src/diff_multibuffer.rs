@@ -1001,7 +1001,8 @@ fn project_diff_sort_path(
         tree_sort_path(repo_path)
     } else {
         match sort_by {
-            GitPanelSortBy::Path => repo_path.into_arc(),
+            // The diff view has no access to modification times; path order keeps it stable.
+            GitPanelSortBy::Path | GitPanelSortBy::Modified => repo_path.into_arc(),
             GitPanelSortBy::Name => name_sort_path(repo_path),
         }
     }
