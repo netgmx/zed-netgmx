@@ -135,7 +135,12 @@ impl Render for QuickActionBar {
         let minimap_enabled = supports_minimap && editor_value.minimap().is_some();
         let has_available_code_actions = editor_value.has_available_code_actions_for_selection();
         let code_action_enabled = editor_value.code_actions_enabled_for_toolbar(cx);
-        let focus_handle = editor_value.focus_handle(cx);
+        // Search acts on the preview while the source is hidden, so its keybinding comes from
+        // the preview's key context.
+        let search_focus_handle = match self.active_item.as_ref().filter(|_| !editor_is_shown) {
+            Some(item) => item.item_focus_handle(cx),
+            None => editor_value.focus_handle(cx),
+        };
 
         let search_button = (editor.buffer_kind(cx) == ItemBufferKind::Singleton).then(|| {
             QuickActionBarButton::new(
@@ -143,7 +148,7 @@ impl Render for QuickActionBar {
                 search::SEARCH_ICON,
                 !self.buffer_search_bar.read(cx).is_dismissed(),
                 Box::new(buffer_search::Deploy::find()),
-                focus_handle.clone(),
+                search_focus_handle,
                 "Buffer Search",
                 {
                     let buffer_search_bar = self.buffer_search_bar.clone();
