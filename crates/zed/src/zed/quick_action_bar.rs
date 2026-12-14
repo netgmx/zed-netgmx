@@ -62,11 +62,14 @@ impl QuickActionBar {
     }
 
     /// The active editor, or the source editor of an active Markdown preview, so the bar looks
-    /// the same in every Markdown view mode.
+    /// the same in every Markdown view mode. A following preview's source is another tab's.
     fn active_editor(&self, cx: &App) -> Option<Entity<Editor>> {
         let item = self.active_item.as_ref()?;
         if let Some(preview) = item.downcast::<MarkdownPreviewView>() {
-            return preview.read(cx).source_editor();
+            let preview = preview.read(cx);
+            return (!preview.is_following())
+                .then(|| preview.source_editor())
+                .flatten();
         }
         item.downcast::<Editor>()
     }
