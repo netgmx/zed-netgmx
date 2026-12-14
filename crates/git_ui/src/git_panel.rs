@@ -60,7 +60,7 @@ use menu;
 use multi_buffer::ExcerptBoundaryInfo;
 use notifications::status_toast::StatusToast;
 use project::{
-    Fs, Project, ProjectPath,
+    Fs, Project, ProjectPath, UpdatedEntriesSet, WorktreeId,
     git_store::{
         CommitDataState, GitStore, GitStoreEvent, Repository, RepositoryEvent, RepositoryId,
         diff_buffer_list::{BranchDiffEvent, DiffBase, DiffBufferList},
@@ -1673,8 +1673,8 @@ impl GitPanel {
             // Saving a file that is already modified changes no git status, so without this the
             // "Date Modified" order would only refresh on the next status change.
             cx.subscribe_in(&project, window, |this, _, event, window, cx| {
-                if let project::Event::WorktreeUpdatedEntries(..) = event {
-                    this.refresh_modified_order(window, cx);
+                if let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event {
+                    this.refresh_modified_order(*worktree_id, changes, window, cx);
                 }
             })
             .detach();
@@ -5472,11 +5472,34 @@ impl GitPanel {
     // Throttled rather than debounced, and kept apart from `update_visible_entries_task`: a file
     // written more often than the debounce would otherwise postpone every refresh, status
     // changes included, for as long as the writes go on.
-    fn refresh_modified_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_modified_order(
+        &mut self,
+        worktree_id: WorktreeId,
+        changes: &UpdatedEntriesSet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.modified_order_refresh_task.is_some()
             || matches!(self.view_mode, GitPanelViewMode::Tree(_))
             || GitPanelSettings::get_global(cx).sort_by != GitPanelSortBy::Modified
         {
+            return;
+        }
+        let Some(repository) = self.active_repository.as_ref() else {
+            return;
+        };
+        let repository = repository.read(cx);
+        // Builds write far more files than are listed, and only the listed ones can reorder.
+        let changes_listed_file = changes.iter().any(|(path, _, _)| {
+            let project_path = ProjectPath {
+                worktree_id,
+                path: path.clone(),
+            };
+            repository
+                .project_path_to_repo_path(&project_path, cx)
+                .is_some_and(|repo_path| repository.status_for_path(&repo_path).is_some())
+        });
+        if !changes_listed_file {
             return;
         }
         self.modified_order_refresh_task = Some(cx.spawn_in(window, async move |this, cx| {

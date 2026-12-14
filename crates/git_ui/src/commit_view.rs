@@ -42,8 +42,11 @@ use ui::{ContextMenu, DiffStat, Disclosure, Divider, Tooltip, WithScrollbar, pre
 use util::{ResultExt, paths::PathStyle, rel_path::RelPath, truncate_and_trailoff};
 use workspace::item::TabTooltipContent;
 use workspace::{
-    Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
-    Workspace, item::ItemEvent, notifications::NotifyTaskExt, pane::SaveIntent,
+    Item, ItemHandle, ItemNavHistory, Toast, ToolbarItemEvent, ToolbarItemLocation,
+    ToolbarItemView, Workspace,
+    item::ItemEvent,
+    notifications::{NotificationId, NotifyTaskExt},
+    pane::SaveIntent,
     searchable::SearchableItemHandle,
 };
 
@@ -389,6 +392,15 @@ impl CommitView {
                                 });
                                 if shown {
                                     workspace.open_panel::<GitPanel>(window, cx);
+                                } else {
+                                    workspace.show_toast(
+                                        Toast::new(
+                                            NotificationId::unique::<CommitView>(),
+                                            "The Git panel shows another repository, so it \
+                                             doesn't list this commit's other files.",
+                                        ),
+                                        cx,
+                                    );
                                 }
                             }
                         }

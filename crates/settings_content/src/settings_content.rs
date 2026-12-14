@@ -910,7 +910,7 @@ pub enum GitPanelSortBy {
     #[default]
     Path,
     Name,
-    /// Most recently modified files first.
+    /// Most recently modified files first. The project diff keeps path order.
     Modified,
 }
 
