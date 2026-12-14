@@ -7,13 +7,14 @@ use workspace::{
     ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace, item::ItemHandle,
 };
 
-use crate::markdown_preview_view::{MarkdownPreviewView, MarkdownViewMode};
+use crate::markdown_preview_view::{MarkdownPreviewEvent, MarkdownPreviewView, MarkdownViewMode};
 
 pub struct MarkdownViewModeToolbar {
     workspace: WeakEntity<Workspace>,
     active_item: Option<Box<dyn ItemHandle>>,
     show: bool,
     _buffer_subscription: Option<Subscription>,
+    _preview_subscription: Option<Subscription>,
     _settings_subscription: Subscription,
 }
 
@@ -34,6 +35,7 @@ impl MarkdownViewModeToolbar {
             active_item: None,
             show: EditorSettings::get_global(cx).toolbar.quick_actions,
             _buffer_subscription: None,
+            _preview_subscription: None,
             _settings_subscription: settings_subscription,
         }
     }
@@ -129,6 +131,22 @@ impl MarkdownViewModeToolbar {
             item.item_focus_handle(cx).focus(window, cx);
         }
     }
+
+    // A file's language can be detected after its editor becomes active.
+    fn watch_buffer(&mut self, cx: &mut Context<Self>) {
+        self._buffer_subscription = self
+            .active_item
+            .as_ref()
+            .and_then(|item| MarkdownPreviewView::view_mode_buffer(item.as_ref(), cx))
+            .map(|buffer| {
+                cx.subscribe(&buffer, |this, _, event, cx| {
+                    if matches!(event, BufferEvent::LanguageChanged(_)) {
+                        cx.emit(ToolbarItemEvent::ChangeLocation(this.location(cx)));
+                        cx.notify();
+                    }
+                })
+            });
+    }
 }
 
 impl EventEmitter<ToolbarItemEvent> for MarkdownViewModeToolbar {}
@@ -173,20 +191,20 @@ impl ToolbarItemView for MarkdownViewModeToolbar {
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
         self.active_item = active_pane_item.map(ItemHandle::boxed_clone);
-        self._buffer_subscription = None;
         cx.notify();
-        let Some(buffer) =
-            active_pane_item.and_then(|item| MarkdownPreviewView::view_mode_buffer(item, cx))
-        else {
-            return ToolbarItemLocation::Hidden;
-        };
-        // A file's language can be detected after its editor becomes active.
-        self._buffer_subscription = Some(cx.subscribe(&buffer, |this, _, event, cx| {
-            if matches!(event, BufferEvent::LanguageChanged(_)) {
-                cx.emit(ToolbarItemEvent::ChangeLocation(this.location(cx)));
-                cx.notify();
-            }
-        }));
+        // A preview can switch to another file's editor while it stays the active item.
+        self._preview_subscription = active_pane_item
+            .and_then(|item| item.downcast::<MarkdownPreviewView>())
+            .map(|preview| {
+                cx.subscribe(&preview, |this, _, event, cx| {
+                    if let MarkdownPreviewEvent::SourceEditorChanged = event {
+                        this.watch_buffer(cx);
+                        cx.emit(ToolbarItemEvent::ChangeLocation(this.location(cx)));
+                        cx.notify();
+                    }
+                })
+            });
+        self.watch_buffer(cx);
         self.location(cx)
     }
 }

@@ -435,6 +435,9 @@ impl MarkdownPreviewView {
         if !replaces_editor {
             return;
         }
+        if !replaces_temporary_editor {
+            Self::carry_pin(&pane, item, &preview, window, cx);
+        }
         pane.update(cx, |pane, cx| {
             if replaces_temporary_editor {
                 pane.replace_preview_item_id(preview.entity_id(), window, cx);
@@ -561,6 +564,7 @@ impl MarkdownPreviewView {
                     window,
                     cx,
                 );
+                Self::carry_pin(&pane, &editor, &preview, window, cx);
                 let editor_id = editor.entity_id();
                 pane.update(cx, |pane, cx| {
                     pane.remove_item(editor_id, false, false, window, cx);
@@ -618,6 +622,9 @@ impl MarkdownPreviewView {
         if show_source {
             Self::take_source_from_other_previews(workspace, preview, window, cx);
         }
+        if show_source && let Some(editor) = preview.read(cx).source_editor() {
+            Self::connect_to_workspace(&editor, workspace, window, cx);
+        }
         if show_source
             && let Some(editor) = preview.read(cx).source_editor()
             && let Some(editor_pane) = workspace.pane_for(&editor)
@@ -633,6 +640,21 @@ impl MarkdownPreviewView {
         });
         if let Some(pane) = workspace.pane_for(preview) {
             Self::refresh_toolbar(&pane, window, cx);
+        }
+    }
+
+    // An editor gets its workspace when it's added to a pane, and go-to-definition, links and
+    // other jumps from it need one. A source the preview made itself was never in a pane.
+    fn connect_to_workspace(
+        editor: &Entity<Editor>,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if editor.read(cx).workspace().is_none() {
+            editor.update(cx, |editor, cx| {
+                editor.added_to_workspace(workspace, window, cx)
+            });
         }
     }
 
@@ -718,7 +740,8 @@ impl MarkdownPreviewView {
             return;
         };
         if !workspace.activate_item(&editor, true, true, window, cx) {
-            Self::add_source_editor(workspace, editor, pane, window, cx);
+            Self::add_source_editor(workspace, editor.clone(), pane, window, cx);
+            Self::carry_pin(pane, preview, &editor, window, cx);
         }
         // When the source was activated in another pane, this one may be left empty.
         let preview_id = preview.entity_id();
@@ -755,6 +778,27 @@ impl MarkdownPreviewView {
         })
         .detach();
         true
+    }
+
+    // A tab replaced by another view of its file keeps its pin.
+    fn carry_pin(
+        pane: &Entity<Pane>,
+        replaced: &dyn ItemHandle,
+        replacement: &dyn ItemHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        pane.update(cx, |pane, cx| {
+            let pinned_count = pane.pinned_count();
+            if let (Some(replaced_index), Some(replacement_index)) = (
+                pane.index_for_item(replaced),
+                pane.index_for_item(replacement),
+            ) && replaced_index < pinned_count
+                && replacement_index >= pinned_count
+            {
+                pane.pin_tab_at(replacement_index, window, cx);
+            }
+        });
     }
 
     fn add_source_editor(
@@ -954,7 +998,9 @@ impl MarkdownPreviewView {
                     })
                     .detach();
                     cx.observe_window_activation(window, |this, window, cx| {
+                        // Another tab of the file saves it too.
                         if !window.is_window_active()
+                            && !this.source_held_elsewhere
                             && matches!(
                                 this.source_autosave_setting(cx),
                                 Some(
@@ -1231,8 +1277,10 @@ impl MarkdownPreviewView {
             return;
         };
         // Edits made here don't reach another tab's autosave, so only a source with a tab of its
-        // own is left to the workspace.
-        if self.source_has_tab(workspace.read(cx)) {
+        // own is left to the workspace. Previews sharing a source leave it to the earliest one.
+        if self.source_has_tab(workspace.read(cx))
+            || self.shares_source_with_earlier_preview(workspace.read(cx), cx)
+        {
             return;
         }
         let project = workspace.read(cx).project().clone();
@@ -1264,6 +1312,19 @@ impl MarkdownPreviewView {
                 }
             }
         })
+    }
+
+    fn shares_source_with_earlier_preview(&self, workspace: &Workspace, cx: &App) -> bool {
+        let Some(editor) = self.source_editor() else {
+            return false;
+        };
+        let preview_id = self.self_handle.entity_id();
+        workspace
+            .items_of_type::<MarkdownPreviewView>(cx)
+            .any(|other_preview| {
+                other_preview.entity_id() < preview_id
+                    && other_preview.read(cx).source_editor().as_ref() == Some(&editor)
+            })
     }
 
     fn source_has_tab(&self, workspace: &Workspace) -> bool {
@@ -2439,6 +2500,9 @@ impl Item for MarkdownPreviewView {
         }
         let source_held_elsewhere = self.is_source_held_elsewhere(workspace, cx);
         self.set_source_held_elsewhere(source_held_elsewhere, cx);
+        if let Some(editor) = self.source_editor() {
+            Self::connect_to_workspace(&editor, workspace, window, cx);
+        }
     }
 
     fn can_save(&self, cx: &App) -> bool {
@@ -2995,27 +3059,45 @@ impl SerializableItem for MarkdownPreviewView {
                 .context("No markdown preview entry found")?;
             let mode = MarkdownPreviewMode::from_db(mode_value);
 
-            let (worktree, relative_path) = project
-                .update(cx, |project, cx| {
-                    project.find_or_create_worktree(abs_path.clone(), false, cx)
-                })
-                .await
-                .context("Path not found")?;
-            let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
-
-            let project_path = ProjectPath {
-                worktree_id,
-                path: relative_path,
+            let restored_editor = cx
+                .update(|window, cx| {
+                    <Editor as SerializableItem>::deserialize(
+                        project.clone(),
+                        workspace.clone(),
+                        workspace_id,
+                        item_id,
+                        window,
+                        cx,
+                    )
+                })?
+                .await;
+            let editor = match restored_editor {
+                Ok(editor) => editor,
+                // Previews stored before their source's edits were kept have only the path.
+                Err(error) => {
+                    log::debug!("Restoring a Markdown preview from its path only: {error:#}");
+                    let (worktree, relative_path) = project
+                        .update(cx, |project, cx| {
+                            project.find_or_create_worktree(abs_path.clone(), false, cx)
+                        })
+                        .await
+                        .context("Path not found")?;
+                    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+                    let project_path = ProjectPath {
+                        worktree_id,
+                        path: relative_path,
+                    };
+                    let buffer = project
+                        .update(cx, |project, cx| project.open_buffer(project_path, cx))
+                        .await?;
+                    cx.update(|window, cx| {
+                        cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx))
+                    })?
+                }
             };
-
-            let buffer = project
-                .update(cx, |project, cx| project.open_buffer(project_path, cx))
-                .await?;
 
             cx.update(|window, cx| {
                 let language_registry = project.read(cx).languages().clone();
-                let editor =
-                    cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
                 let preview = MarkdownPreviewView::new(
                     mode,
                     editor,
@@ -3047,13 +3129,17 @@ impl SerializableItem for MarkdownPreviewView {
         closing: bool,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
-        // Only the file's path is stored, not unsaved edits. Declining to serialize makes quitting
-        // ask to save them instead of restoring the file without them.
-        if closing && self.is_dirty(cx) {
-            return None;
-        }
         let workspace_id = workspace.database_id()?;
         let editor = self.active_editor.as_ref()?.editor.clone();
+        // The source's unsaved edits are stored the way an editor tab stores them, under this
+        // preview's item id, so quitting can restore them too.
+        let source_task = editor.update(cx, |editor, cx| {
+            SerializableItem::serialize(editor, workspace, item_id, closing, cx)
+        });
+        // Without them stored, quitting must ask to save them instead of dropping them.
+        if closing && self.is_dirty(cx) && source_task.is_none() {
+            return None;
+        }
         let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
         let file = buffer.read(cx).file()?;
         let worktree_id = file.worktree_id(cx);
@@ -3068,7 +3154,11 @@ impl SerializableItem for MarkdownPreviewView {
         let db = persistence::MarkdownPreviewDb::global(cx);
         Some(cx.background_spawn(async move {
             db.save_preview(item_id, workspace_id, abs_path, mode, show_source)
-                .await
+                .await?;
+            if let Some(source_task) = source_task {
+                source_task.await?;
+            }
+            Ok(())
         }))
     }
 
@@ -4434,17 +4524,43 @@ mod tests {
                 "search acts on the shown source"
             );
         });
-        multi_workspace
+        let (serialization, item_id, workspace_id) = multi_workspace
             .update(cx, |multi_workspace, _, cx| {
-                multi_workspace.workspace().update(cx, |workspace, cx| {
-                    let serializable = active.to_serializable_item_handle(cx).unwrap();
-                    assert!(
-                        serializable.serialize(workspace, true, cx).is_none(),
-                        "quitting asks to save unsaved edits rather than dropping them"
-                    );
-                })
+                let workspace = multi_workspace.workspace().clone();
+                let workspace_id = workspace.read(cx).database_id().unwrap();
+                let serialization = workspace
+                    .update(cx, |workspace, cx| {
+                        let serializable = active.to_serializable_item_handle(cx).unwrap();
+                        serializable.serialize(workspace, true, cx)
+                    })
+                    .expect("quitting keeps the unsaved edits to restore");
+                (serialization, active.item_id().as_u64(), workspace_id)
             })
             .unwrap();
+        serialization.await.unwrap();
+        let restore = multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                let project = workspace.read(cx).project().clone();
+                <MarkdownPreviewView as workspace::item::SerializableItem>::deserialize(
+                    project,
+                    workspace.downgrade(),
+                    workspace_id,
+                    item_id,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        let restored = restore.await.unwrap();
+        cx.read(|cx| {
+            let restored_source = restored.read(cx).source_editor().unwrap();
+            assert!(
+                restored_source.read(cx).text(cx).starts_with("More "),
+                "a restart restores the unsaved edits"
+            );
+        });
+        drop(restored);
 
         let discard = multi_workspace
             .update(cx, |_, window, cx| {
@@ -4870,6 +4986,12 @@ mod tests {
             "an editor can be drawn in one place only"
         );
         cx.read(|cx| {
+            assert!(
+                clone_source.read(cx).workspace().is_some(),
+                "jumps from the shown source need its workspace"
+            );
+        });
+        cx.read(|cx| {
             assert_eq!(
                 source.read(cx).buffer().read(cx).as_singleton(),
                 clone_source.read(cx).buffer().read(cx).as_singleton()
@@ -5190,6 +5312,53 @@ mod tests {
                 "a copy split off an editor tab stays an editor"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn switching_a_pinned_tab_keeps_it_pinned(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) =
+            markdown_workspace(cx, json!({ "a.md": "# A\n", "note.md": "# Note\n" }), false).await;
+        open_project_file(cx, &project, &multi_workspace, "a.md", None, true).await;
+        let item = open_project_file(cx, &project, &multi_workspace, "note.md", None, true).await;
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                pane.update(cx, |pane, cx| {
+                    let index = pane.index_for_item(item.as_ref()).unwrap();
+                    pane.pin_tab_at(index, window, cx);
+                });
+            })
+            .unwrap();
+        let pinned_mode_tab = |cx: &mut TestAppContext| {
+            pane.read_with(cx, |pane, cx| {
+                assert_eq!(pane.pinned_count(), 1);
+                let pinned = pane.items().next().unwrap();
+                MarkdownPreviewView::view_mode(pinned.as_ref(), cx)
+            })
+        };
+
+        for mode in [
+            MarkdownViewMode::Split,
+            MarkdownViewMode::Preview,
+            MarkdownViewMode::Edit,
+        ] {
+            let item = workspace.read_with(cx, |workspace, cx| workspace.active_item(cx).unwrap());
+            multi_workspace
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        MarkdownPreviewView::set_view_mode(
+                            workspace,
+                            item.as_ref(),
+                            mode,
+                            window,
+                            cx,
+                        );
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(pinned_mode_tab(cx), Some(mode), "the pin follows the file");
+        }
     }
 
     #[gpui::test]
