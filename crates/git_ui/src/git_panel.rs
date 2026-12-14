@@ -1379,6 +1379,7 @@ impl From<&Arc<InitialGraphCommitData>> for CommitHistoryEntry {
     }
 }
 
+/// The History tab's view of a single commit: its message and changed files.
 struct HistoryCommitDetail {
     sha: Oid,
     repository: WeakEntity<Repository>,
