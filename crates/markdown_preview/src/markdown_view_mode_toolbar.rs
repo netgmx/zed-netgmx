@@ -35,8 +35,7 @@ impl MarkdownViewModeToolbar {
 
     fn current_mode(&self, cx: &App) -> Option<MarkdownViewMode> {
         let item = self.active_item.as_ref()?;
-        let workspace = self.workspace.upgrade()?;
-        MarkdownPreviewView::view_mode(workspace.read(cx), item.as_ref(), cx)
+        MarkdownPreviewView::view_mode(item.as_ref(), cx)
     }
 
     fn render_mode_button(

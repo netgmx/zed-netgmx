@@ -287,7 +287,7 @@ impl MarkdownPreviewView {
                 let Some(editor) = item.downcast::<Editor>() else {
                     return;
                 };
-                if !Self::is_markdown_editor(workspace, &editor, cx) {
+                if !Self::is_markdown_editor(&editor, cx) {
                     return;
                 }
                 let view_mode = MarkdownViewMode::for_new_files(cx);
@@ -297,9 +297,18 @@ impl MarkdownPreviewView {
                 let Some(pane) = workspace.pane_for_item_id(item.item_id()) else {
                     return;
                 };
+                // A preview of the file already in the pane keeps the mode it's in.
+                let opens_in_split = match Self::find_existing_independent_preview_item_idx(
+                    pane.read(cx),
+                    &editor,
+                    cx,
+                ) {
+                    Some((existing_preview, _)) => existing_preview.read(cx).show_source,
+                    None => view_mode == MarkdownViewMode::Split,
+                };
                 // A dirty editor keeps its tab beside a preview, where its edits stay visible;
                 // Split shows them in the preview's tab instead.
-                let replaces_editor = view_mode == MarkdownViewMode::Split || !item.is_dirty(cx);
+                let replaces_editor = opens_in_split || !item.is_dirty(cx);
                 let replaces_temporary_editor =
                     replaces_editor && pane.read(cx).is_active_preview_item(item.item_id());
                 let activate = workspace.active_pane() == &pane
@@ -331,7 +340,7 @@ impl MarkdownPreviewView {
                 // A reused preview binds to the new editor too, as a jump into the file moves that
                 // editor's cursor.
                 Self::bind_to_editor(&preview, editor, window, cx);
-                if view_mode == MarkdownViewMode::Split {
+                if opens_in_split {
                     Self::show_source_beside(workspace, &preview, true, focus, window, cx);
                 }
             },
@@ -411,8 +420,6 @@ impl MarkdownPreviewView {
         editor.focus_handle(cx).focus(window, cx);
     }
 
-    // Unlike `view_mode`, this doesn't read the workspace, so toolbars can call it while the
-    // workspace is being updated.
     pub fn view_mode_buffer(item: &dyn ItemHandle, cx: &App) -> Option<Entity<Buffer>> {
         let editor = if let Some(preview) = item.downcast::<MarkdownPreviewView>() {
             let preview = preview.read(cx);
@@ -426,11 +433,8 @@ impl MarkdownPreviewView {
         editor.read(cx).buffer().read(cx).as_singleton()
     }
 
-    pub fn view_mode(
-        workspace: &Workspace,
-        item: &dyn ItemHandle,
-        cx: &App,
-    ) -> Option<MarkdownViewMode> {
+    // Reads no workspace, since toolbars ask for it while the workspace is being updated.
+    pub fn view_mode(item: &dyn ItemHandle, cx: &App) -> Option<MarkdownViewMode> {
         if let Some(preview) = item.downcast::<MarkdownPreviewView>() {
             let preview = preview.read(cx);
             if preview.mode != MarkdownPreviewMode::Default || preview.active_editor.is_none() {
@@ -443,7 +447,7 @@ impl MarkdownPreviewView {
             })
         } else {
             let editor = item.downcast::<Editor>()?;
-            Self::is_markdown_editor(workspace, &editor, cx).then_some(MarkdownViewMode::Edit)
+            Self::is_markdown_editor(&editor, cx).then_some(MarkdownViewMode::Edit)
         }
     }
 
@@ -459,7 +463,7 @@ impl MarkdownPreviewView {
         let Some(pane) = workspace.pane_for(item) else {
             return;
         };
-        let Some(current) = Self::view_mode(workspace, item, cx) else {
+        let Some(current) = Self::view_mode(item, cx) else {
             return;
         };
         if current == target {
@@ -967,7 +971,7 @@ impl MarkdownPreviewView {
         false
     }
 
-    fn is_markdown_editor(workspace: &Workspace, editor: &Entity<Editor>, cx: &App) -> bool {
+    fn is_markdown_editor(editor: &Entity<Editor>, cx: &App) -> bool {
         let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
             return false;
         };
@@ -978,7 +982,10 @@ impl MarkdownPreviewView {
         let Some(file) = buffer.file() else {
             return false;
         };
-        let languages = workspace.project().read(cx).languages().clone();
+        let Some(project) = editor.read(cx).project() else {
+            return false;
+        };
+        let languages = project.read(cx).languages().clone();
         let Some(markdown) = languages.available_language_for_name("Markdown") else {
             return false;
         };
@@ -3019,6 +3026,7 @@ mod tests {
     use crate::markdown_preview_view::Resource;
     use crate::markdown_preview_view::resolve_preview_image;
     use crate::markdown_preview_view::resolve_project_path_for_preview_image;
+    use crate::markdown_view_mode_toolbar::MarkdownViewModeToolbar;
     use crate::{CloseAndReturnToEditor, OpenPreviewToTheSide};
     use buffer_diff::BufferDiff;
     use editor::Editor;
@@ -4249,10 +4257,7 @@ mod tests {
         };
         let mode_of = |cx: &mut TestAppContext, item: &dyn ItemHandle| {
             multi_workspace
-                .update(cx, |multi_workspace, _, cx| {
-                    let workspace = multi_workspace.workspace().read(cx);
-                    MarkdownPreviewView::view_mode(workspace, item, cx)
-                })
+                .update(cx, |_, _, cx| MarkdownPreviewView::view_mode(item, cx))
                 .unwrap()
         };
         let set_mode = |cx: &mut TestAppContext, item: &dyn ItemHandle, mode: MarkdownViewMode| {
@@ -4508,9 +4513,7 @@ mod tests {
         };
         let active_mode = |cx: &mut TestAppContext| {
             let item = active_item(cx);
-            workspace.read_with(cx, |workspace, cx| {
-                MarkdownPreviewView::view_mode(workspace, item.as_ref(), cx)
-            })
+            cx.read(|cx| MarkdownPreviewView::view_mode(item.as_ref(), cx))
         };
 
         open_project_file(cx, &project, &multi_workspace, "a.md", None, true).await;
@@ -4883,6 +4886,53 @@ mod tests {
                 "an editor can be drawn in one place only"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn view_mode_switch_follows_the_active_tab(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) =
+            markdown_workspace(cx, json!({ "note.md": "# Note\n" }), false).await;
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                let switch = cx.new(|_| MarkdownViewModeToolbar::new(workspace.downgrade()));
+                let pane = workspace.read(cx).active_pane().clone();
+                pane.update(cx, |pane, cx| {
+                    pane.toolbar().update(cx, |toolbar, cx| {
+                        toolbar.add_item(switch, window, cx);
+                    });
+                });
+            })
+            .unwrap();
+
+        // Toolbars update while the workspace is being updated, which they must not read.
+        open_project_file(cx, &project, &multi_workspace, "note.md", None, true).await;
+        for mode in [
+            MarkdownViewMode::Split,
+            MarkdownViewMode::Preview,
+            MarkdownViewMode::Edit,
+        ] {
+            let item = workspace.read_with(cx, |workspace, cx| workspace.active_item(cx).unwrap());
+            multi_workspace
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        MarkdownPreviewView::set_view_mode(
+                            workspace,
+                            item.as_ref(),
+                            mode,
+                            window,
+                            cx,
+                        );
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let active =
+                workspace.read_with(cx, |workspace, cx| workspace.active_item(cx).unwrap());
+            assert_eq!(
+                cx.read(|cx| MarkdownPreviewView::view_mode(active.as_ref(), cx)),
+                Some(mode)
+            );
+        }
     }
 
     #[gpui::test]
