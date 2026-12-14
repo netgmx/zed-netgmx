@@ -1,6 +1,7 @@
-use editor::Editor;
+use editor::{Editor, EditorSettings};
 use gpui::{Empty, EventEmitter, Keystroke, Modifiers, Subscription, WeakEntity};
 use language::BufferEvent;
+use settings::{Settings as _, SettingsStore};
 use ui::{Tooltip, prelude::*, text_for_keystroke};
 use workspace::{
     ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace, item::ItemHandle,
@@ -11,22 +12,36 @@ use crate::markdown_preview_view::{MarkdownPreviewView, MarkdownViewMode};
 pub struct MarkdownViewModeToolbar {
     workspace: WeakEntity<Workspace>,
     active_item: Option<Box<dyn ItemHandle>>,
+    show: bool,
     _buffer_subscription: Option<Subscription>,
+    _settings_subscription: Subscription,
 }
 
 impl MarkdownViewModeToolbar {
-    pub fn new(workspace: WeakEntity<Workspace>) -> Self {
+    pub fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
+        // It replaces the quick action bar's preview button, so the setting hiding that bar
+        // hides it too.
+        let settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
+            let show = EditorSettings::get_global(cx).toolbar.quick_actions;
+            if show != this.show {
+                this.show = show;
+                cx.emit(ToolbarItemEvent::ChangeLocation(this.location(cx)));
+                cx.notify();
+            }
+        });
         Self {
             workspace,
             active_item: None,
+            show: EditorSettings::get_global(cx).toolbar.quick_actions,
             _buffer_subscription: None,
+            _settings_subscription: settings_subscription,
         }
     }
 
     // Shown exactly when there's a mode to switch from, so the switch and the modes agree on
     // what's a Markdown file.
     fn location(&self, cx: &App) -> ToolbarItemLocation {
-        if self.current_mode(cx).is_some() {
+        if self.show && self.current_mode(cx).is_some() {
             ToolbarItemLocation::PrimaryRight
         } else {
             ToolbarItemLocation::Hidden
@@ -110,6 +125,8 @@ impl MarkdownViewModeToolbar {
             MarkdownPreviewView::open_preview_to_the_side_of_pane(
                 workspace, editor, pane, window, cx,
             );
+            // That focuses the source, which a Preview tab doesn't draw.
+            item.item_focus_handle(cx).focus(window, cx);
         }
     }
 }
@@ -118,7 +135,7 @@ impl EventEmitter<ToolbarItemEvent> for MarkdownViewModeToolbar {}
 
 impl Render for MarkdownViewModeToolbar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(current_mode) = self.current_mode(cx) else {
+        let Some(current_mode) = self.current_mode(cx).filter(|_| self.show) else {
             return Empty.into_any_element();
         };
         h_flex()

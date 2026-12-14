@@ -1244,7 +1244,7 @@ fn initialize_pane(
                 cx.new(|cx| QuickActionBar::new(buffer_search_bar, workspace, cx));
             toolbar.add_item(quick_action_bar, window, cx);
             let markdown_view_mode_toolbar =
-                cx.new(|_| MarkdownViewModeToolbar::new(workspace_handle.clone()));
+                cx.new(|cx| MarkdownViewModeToolbar::new(workspace_handle.clone(), cx));
             toolbar.add_item(markdown_view_mode_toolbar, window, cx);
             let diagnostic_editor_controls = cx.new(|_| diagnostics::ToolbarControls::new());
             toolbar.add_item(diagnostic_editor_controls, window, cx);

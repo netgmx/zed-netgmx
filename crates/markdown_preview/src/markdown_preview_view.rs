@@ -91,7 +91,7 @@ pub struct MarkdownPreviewView {
     /// background parse is in flight. Tracked so matches can be invalidated once it lands.
     markdown_parse_pending: bool,
     show_source: bool,
-    source_in_pane: bool,
+    source_held_elsewhere: bool,
     pending_source_autosave: Option<Task<()>>,
     nav_history: Option<ItemNavHistory>,
 }
@@ -605,8 +605,8 @@ impl MarkdownPreviewView {
         let own_editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
         preview.update(cx, |preview, cx| {
             preview.set_editor(own_editor, window, cx);
-            let source_in_pane = preview.is_source_in_pane(workspace);
-            preview.set_source_in_pane(source_in_pane, cx);
+            let source_held_elsewhere = preview.is_source_held_elsewhere(workspace, cx);
+            preview.set_source_held_elsewhere(source_held_elsewhere, cx);
         });
     }
 
@@ -846,8 +846,8 @@ impl MarkdownPreviewView {
                 mode,
                 markdown_parse_pending: false,
                 show_source: false,
-                // Previews are created from an editor that is open in a pane.
-                source_in_pane: true,
+                // Previews are created from an editor that has a tab.
+                source_held_elsewhere: true,
                 pending_source_autosave: None,
                 nav_history: None,
             };
@@ -1015,13 +1015,12 @@ impl MarkdownPreviewView {
                     EditorEvent::Edited { .. } => {
                         this.update_markdown_from_active_editor(true, false, window, cx);
                         // An edit makes a temporary tab permanent, which the source can't do
-                        // for itself while it's in no pane. Read from the workspace, since the
-                        // edit can arrive before the event that updates `source_in_pane`.
-                        let source_in_pane = this
+                        // for itself while it's in no pane.
+                        let source_has_tab = this
                             .workspace
                             .upgrade()
-                            .is_some_and(|workspace| this.is_source_in_pane(workspace.read(cx)));
-                        if !source_in_pane {
+                            .is_some_and(|workspace| this.source_has_tab(workspace.read(cx)));
+                        if !source_has_tab {
                             cx.emit(MarkdownPreviewEvent::SourceEdited);
                         }
                         if let Some(AutosaveSetting::AfterDelay { milliseconds }) =
@@ -1058,7 +1057,10 @@ impl MarkdownPreviewView {
                         if let Some(selection_start) = selection_start {
                             // A source on no screen only moves when something jumps into the
                             // file, which the preview then shows.
-                            let source_hidden = !this.show_source && !this.source_in_pane;
+                            let source_hidden = !this.show_source
+                                && !this.workspace.upgrade().is_some_and(|workspace| {
+                                    this.source_has_tab(workspace.read(cx))
+                                });
                             let reveal = editor_is_focused
                                 || this.focus_handle.is_focused(window)
                                 || source_hidden;
@@ -1114,8 +1116,8 @@ impl MarkdownPreviewView {
                 self.set_editor(editor, window, cx);
             }
         }
-        let source_in_pane = self.is_source_in_pane(workspace.read(cx));
-        self.set_source_in_pane(source_in_pane, cx);
+        let source_held_elsewhere = self.is_source_held_elsewhere(workspace.read(cx), cx);
+        self.set_source_held_elsewhere(source_held_elsewhere, cx);
     }
 
     fn source_autosave_setting(&self, cx: &App) -> Option<AutosaveSetting> {
@@ -1141,14 +1143,16 @@ impl MarkdownPreviewView {
     // is not one of.
     fn autosave_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_source_autosave = None;
-        if self.source_in_pane {
-            return;
-        }
         let (Some(state), Some(workspace)) =
             (self.active_editor.as_ref(), self.workspace.upgrade())
         else {
             return;
         };
+        // Edits made here don't reach another tab's autosave, so only a source with a tab of its
+        // own is left to the workspace.
+        if self.source_has_tab(workspace.read(cx)) {
+            return;
+        }
         let project = workspace.read(cx).project().clone();
         Pane::autosave_item(&state.editor, project, window, cx).detach_and_log_err(cx);
     }
@@ -1175,15 +1179,39 @@ impl MarkdownPreviewView {
         })
     }
 
-    fn is_source_in_pane(&self, workspace: &Workspace) -> bool {
+    fn source_has_tab(&self, workspace: &Workspace) -> bool {
         self.active_editor
             .as_ref()
             .is_some_and(|state| workspace.pane_for(&state.editor).is_some())
     }
 
-    fn set_source_in_pane(&mut self, source_in_pane: bool, cx: &mut Context<Self>) {
-        if source_in_pane != self.source_in_pane {
-            self.source_in_pane = source_in_pane;
+    // Exactly one tab of a file reports its unsaved changes, so closing or quitting asks once:
+    // an editor tab of the file if there is one, else the preview of it that was created first.
+    fn is_source_held_elsewhere(&self, workspace: &Workspace, cx: &App) -> bool {
+        let Some(buffer) = self
+            .source_editor()
+            .and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton())
+        else {
+            return false;
+        };
+        let buffer_id = buffer.entity_id();
+        let preview_id = self.self_handle.entity_id();
+        workspace.items(cx).any(|item| {
+            if item.item_id() == preview_id {
+                return false;
+            }
+            match item.downcast::<MarkdownPreviewView>() {
+                Some(preview) => {
+                    preview.entity_id() < preview_id && preview.read(cx).is_previewing(&buffer, cx)
+                }
+                None => item.project_item_model_ids(cx).contains(&buffer_id),
+            }
+        })
+    }
+
+    fn set_source_held_elsewhere(&mut self, source_held_elsewhere: bool, cx: &mut Context<Self>) {
+        if source_held_elsewhere != self.source_held_elsewhere {
+            self.source_held_elsewhere = source_held_elsewhere;
             cx.emit(MarkdownPreviewEvent::SourceDirtyChanged);
         }
     }
@@ -2314,8 +2342,8 @@ impl Item for MarkdownPreviewView {
         {
             self.set_editor(editor, window, cx);
         }
-        let source_in_pane = self.is_source_in_pane(workspace);
-        self.set_source_in_pane(source_in_pane, cx);
+        let source_held_elsewhere = self.is_source_held_elsewhere(workspace, cx);
+        self.set_source_held_elsewhere(source_held_elsewhere, cx);
     }
 
     fn can_save(&self, cx: &App) -> bool {
@@ -2429,11 +2457,11 @@ impl Item for MarkdownPreviewView {
         editor.update(cx, |editor, cx| editor.breadcrumb_prefix(window, cx))
     }
 
-    // When this preview replaced its source's tab, it is the only tab holding the source's unsaved
-    // changes, so closing it must offer to save them. While another tab holds the source, that tab
-    // does, and a prompt here would ask twice.
+    // When this preview replaced its source's tab, it may be the only tab holding the source's
+    // unsaved changes, so closing it must offer to save them. While another tab of the file
+    // reports them, a prompt here would ask twice.
     fn is_dirty(&self, cx: &App) -> bool {
-        !self.source_in_pane
+        !self.source_held_elsewhere
             && self
                 .active_editor
                 .as_ref()
@@ -2441,7 +2469,7 @@ impl Item for MarkdownPreviewView {
     }
 
     fn has_conflict(&self, cx: &App) -> bool {
-        !self.source_in_pane
+        !self.source_held_elsewhere
             && self
                 .active_editor
                 .as_ref()
@@ -2449,7 +2477,7 @@ impl Item for MarkdownPreviewView {
     }
 
     fn has_deleted_file(&self, cx: &App) -> bool {
-        !self.source_in_pane
+        !self.source_held_elsewhere
             && self
                 .active_editor
                 .as_ref()
@@ -4767,6 +4795,12 @@ mod tests {
             cx.read(|cx| source.read(cx).is_dirty(cx)),
             "discarding one tab's changes keeps those another tab still shows"
         );
+        cx.read(|cx| {
+            assert!(
+                preview.read(cx).is_dirty(cx) != clone.read(cx).is_dirty(cx),
+                "exactly one tab of the file reports its unsaved changes"
+            );
+        });
     }
 
     #[gpui::test]
@@ -4894,7 +4928,7 @@ mod tests {
             markdown_workspace(cx, json!({ "note.md": "# Note\n" }), false).await;
         multi_workspace
             .update(cx, |_, window, cx| {
-                let switch = cx.new(|_| MarkdownViewModeToolbar::new(workspace.downgrade()));
+                let switch = cx.new(|cx| MarkdownViewModeToolbar::new(workspace.downgrade(), cx));
                 let pane = workspace.read(cx).active_pane().clone();
                 pane.update(cx, |pane, cx| {
                     pane.toolbar().update(cx, |toolbar, cx| {

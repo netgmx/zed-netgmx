@@ -13,7 +13,7 @@ use gpui::{
     FocusHandle, Focusable, InteractiveElement, ParentElement, Render, Styled, Subscription,
     WeakEntity, Window, anchored, deferred, point,
 };
-use markdown_preview::markdown_preview_view::MarkdownPreviewView;
+use markdown_preview::markdown_preview_view::{MarkdownPreviewEvent, MarkdownPreviewView};
 use project::project_settings::{DiagnosticSeverity, ProjectSettings};
 use search::{BufferSearchBar, buffer_search};
 use settings::{GitDiffBaseSetting, Settings, SettingsStore, update_settings_file};
@@ -32,6 +32,7 @@ const MAX_CODE_ACTION_MENU_LINES: u32 = 16;
 
 pub struct QuickActionBar {
     _inlay_hints_enabled_subscription: Option<Subscription>,
+    _preview_subscription: Option<Subscription>,
     active_item: Option<Box<dyn ItemHandle>>,
     buffer_search_bar: Entity<BufferSearchBar>,
     show: bool,
@@ -48,6 +49,7 @@ impl QuickActionBar {
     ) -> Self {
         let mut this = Self {
             _inlay_hints_enabled_subscription: None,
+            _preview_subscription: None,
             active_item: None,
             buffer_search_bar,
             show: true,
@@ -80,6 +82,43 @@ impl QuickActionBar {
             item.downcast::<MarkdownPreviewView>()
                 .is_none_or(|preview| preview.read(cx).shows_source())
         })
+    }
+
+    fn observe_active_editor(&mut self, cx: &mut Context<Self>) {
+        self._inlay_hints_enabled_subscription.take();
+        if let Some(editor) = self.active_editor(cx) {
+            let (mut inlay_hints_enabled, mut supports_inlay_hints, mut supports_semantic_tokens) =
+                editor.update(cx, |editor, cx| {
+                    (
+                        editor.inlay_hints_enabled(),
+                        editor.supports_inlay_hints(cx),
+                        editor.supports_semantic_tokens(cx),
+                    )
+                });
+            self._inlay_hints_enabled_subscription =
+                Some(cx.observe(&editor, move |_, editor, cx| {
+                    let (
+                        new_inlay_hints_enabled,
+                        new_supports_inlay_hints,
+                        new_supports_semantic_tokens,
+                    ) = editor.update(cx, |editor, cx| {
+                        (
+                            editor.inlay_hints_enabled(),
+                            editor.supports_inlay_hints(cx),
+                            editor.supports_semantic_tokens(cx),
+                        )
+                    });
+                    let should_notify = inlay_hints_enabled != new_inlay_hints_enabled
+                        || supports_inlay_hints != new_supports_inlay_hints
+                        || supports_semantic_tokens != new_supports_semantic_tokens;
+                    inlay_hints_enabled = new_inlay_hints_enabled;
+                    supports_inlay_hints = new_supports_inlay_hints;
+                    supports_semantic_tokens = new_supports_semantic_tokens;
+                    if should_notify {
+                        cx.notify()
+                    }
+                }));
+        }
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -754,45 +793,19 @@ impl ToolbarItemView for QuickActionBar {
         // The item can stay the same while a Markdown preview shows or hides its source, which
         // enables or disables the editor buttons.
         cx.notify();
+        self._preview_subscription = active_pane_item
+            .and_then(|item| item.downcast::<MarkdownPreviewView>())
+            .map(|preview| {
+                // A preview can switch to another source editor while it stays the active item.
+                cx.subscribe(&preview, |this, _, event, cx| {
+                    if let MarkdownPreviewEvent::SourceEditorChanged = event {
+                        this.observe_active_editor(cx);
+                        cx.notify();
+                    }
+                })
+            });
         if active_pane_item.is_some() {
-            self._inlay_hints_enabled_subscription.take();
-
-            if let Some(editor) = self.active_editor(cx) {
-                let (
-                    mut inlay_hints_enabled,
-                    mut supports_inlay_hints,
-                    mut supports_semantic_tokens,
-                ) = editor.update(cx, |editor, cx| {
-                    (
-                        editor.inlay_hints_enabled(),
-                        editor.supports_inlay_hints(cx),
-                        editor.supports_semantic_tokens(cx),
-                    )
-                });
-                self._inlay_hints_enabled_subscription =
-                    Some(cx.observe(&editor, move |_, editor, cx| {
-                        let (
-                            new_inlay_hints_enabled,
-                            new_supports_inlay_hints,
-                            new_supports_semantic_tokens,
-                        ) = editor.update(cx, |editor, cx| {
-                            (
-                                editor.inlay_hints_enabled(),
-                                editor.supports_inlay_hints(cx),
-                                editor.supports_semantic_tokens(cx),
-                            )
-                        });
-                        let should_notify = inlay_hints_enabled != new_inlay_hints_enabled
-                            || supports_inlay_hints != new_supports_inlay_hints
-                            || supports_semantic_tokens != new_supports_semantic_tokens;
-                        inlay_hints_enabled = new_inlay_hints_enabled;
-                        supports_inlay_hints = new_supports_inlay_hints;
-                        supports_semantic_tokens = new_supports_semantic_tokens;
-                        if should_notify {
-                            cx.notify()
-                        }
-                    }));
-            }
+            self.observe_active_editor(cx);
         }
         self.get_toolbar_item_location(cx)
     }
