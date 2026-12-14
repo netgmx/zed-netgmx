@@ -1127,7 +1127,8 @@
     //   "path"
     // 2. Alphabetically by file name:
     //   "name"
-    // 3. By modification date, most recent first (the project diff keeps path order):
+    // 3. By modification date, most recent first. Files outside the project's folders sort
+    //    last, and the project diff keeps path order:
     //   "modified"
     //
     // Default: path

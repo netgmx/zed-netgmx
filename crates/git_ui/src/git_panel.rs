@@ -5837,7 +5837,8 @@ impl GitPanel {
                         .cmp(&b.repo_path.file_name())
                         .then_with(|| a.repo_path.cmp(&b.repo_path))
                 }),
-                // Deleted files have no modification time and sort last.
+                // Deleted files, and files outside the project's folders, have no modification
+                // time in the project and sort last.
                 GitPanelSortBy::Modified => entries.sort_by_cached_key(|entry| {
                     (
                         std::cmp::Reverse(modified_time(&entry.repo_path)),
