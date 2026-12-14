@@ -13,6 +13,7 @@ use gpui::{
     FocusHandle, Focusable, InteractiveElement, ParentElement, Render, Styled, Subscription,
     WeakEntity, Window, anchored, deferred, point,
 };
+use markdown_preview::markdown_preview_view::MarkdownPreviewView;
 use project::project_settings::{DiagnosticSeverity, ProjectSettings};
 use search::{BufferSearchBar, buffer_search};
 use settings::{GitDiffBaseSetting, Settings, SettingsStore, update_settings_file};
@@ -60,10 +61,22 @@ impl QuickActionBar {
         this
     }
 
-    fn active_editor(&self) -> Option<Entity<Editor>> {
-        self.active_item
-            .as_ref()
-            .and_then(|item| item.downcast::<Editor>())
+    /// The active editor, or the source editor of an active Markdown preview, so the bar looks
+    /// the same in every Markdown view mode.
+    fn active_editor(&self, cx: &App) -> Option<Entity<Editor>> {
+        let item = self.active_item.as_ref()?;
+        if let Some(preview) = item.downcast::<MarkdownPreviewView>() {
+            return preview.read(cx).source_editor();
+        }
+        item.downcast::<Editor>()
+    }
+
+    /// Whether the editor from `active_editor` is on screen, so actions on it can be taken.
+    fn active_editor_is_shown(&self, cx: &App) -> bool {
+        self.active_item.as_ref().is_some_and(|item| {
+            item.downcast::<MarkdownPreviewView>()
+                .is_none_or(|preview| preview.read(cx).shows_source())
+        })
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -71,13 +84,13 @@ impl QuickActionBar {
         if new_show != self.show {
             self.show = new_show;
             cx.emit(ToolbarItemEvent::ChangeLocation(
-                self.get_toolbar_item_location(),
+                self.get_toolbar_item_location(cx),
             ));
         }
     }
 
-    fn get_toolbar_item_location(&self) -> ToolbarItemLocation {
-        if self.show && self.active_editor().is_some() {
+    fn get_toolbar_item_location(&self, cx: &App) -> ToolbarItemLocation {
+        if self.show && self.active_editor(cx).is_some() {
             ToolbarItemLocation::PrimaryRight
         } else {
             ToolbarItemLocation::Hidden
@@ -87,9 +100,10 @@ impl QuickActionBar {
 
 impl Render for QuickActionBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(editor) = self.active_editor() else {
+        let Some(editor) = self.active_editor(cx) else {
             return div().id("empty quick action bar");
         };
+        let editor_is_shown = self.active_editor_is_shown(cx);
 
         let supports_inlay_hints = editor.update(cx, |editor, cx| editor.supports_inlay_hints(cx));
         let supports_semantic_tokens =
@@ -161,7 +175,7 @@ impl Render for QuickActionBar {
                     IconButton::new("toggle_code_actions_icon", IconName::BoltOutlined)
                         .icon_size(IconSize::Small)
                         .style(ButtonStyle::Subtle)
-                        .disabled(!has_available_code_actions)
+                        .disabled(!has_available_code_actions || !editor_is_shown)
                         .toggle_state(is_deployed)
                         .when(!is_deployed, |this| {
                             this.when(has_available_code_actions, |this| {
@@ -221,6 +235,7 @@ impl Render for QuickActionBar {
                     IconButton::new("toggle_editor_selections_icon", IconName::CursorIBeam)
                         .icon_size(IconSize::Small)
                         .style(ButtonStyle::Subtle)
+                        .disabled(!editor_is_shown)
                         .toggle_state(self.toggle_selections_handle.is_deployed()),
                     Tooltip::text("Selection Controls"),
                 )
@@ -292,6 +307,7 @@ impl Render for QuickActionBar {
                 .trigger_with_tooltip(
                     IconButton::new("toggle_editor_settings_icon", IconName::Filter)
                         .icon_size(IconSize::Small)
+                        .disabled(!editor_is_shown)
                         .toggle_state(self.toggle_settings_handle.is_deployed()),
                     Tooltip::text("Editor Controls"),
                 )
@@ -727,10 +743,13 @@ impl ToolbarItemView for QuickActionBar {
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
         self.active_item = active_pane_item.map(ItemHandle::boxed_clone);
-        if let Some(active_item) = active_pane_item {
+        // The item can stay the same while a Markdown preview shows or hides its source, which
+        // enables or disables the editor buttons.
+        cx.notify();
+        if active_pane_item.is_some() {
             self._inlay_hints_enabled_subscription.take();
 
-            if let Some(editor) = active_item.downcast::<Editor>() {
+            if let Some(editor) = self.active_editor(cx) {
                 let (
                     mut inlay_hints_enabled,
                     mut supports_inlay_hints,
@@ -767,6 +786,6 @@ impl ToolbarItemView for QuickActionBar {
                     }));
             }
         }
-        self.get_toolbar_item_location()
+        self.get_toolbar_item_location(cx)
     }
 }

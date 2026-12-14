@@ -3,6 +3,7 @@ use workspace::Workspace;
 
 pub mod markdown_preview_settings;
 pub mod markdown_preview_view;
+pub mod markdown_view_mode_toolbar;
 
 pub use zed_actions::preview::markdown::{OpenPreview, OpenPreviewToTheSide};
 
