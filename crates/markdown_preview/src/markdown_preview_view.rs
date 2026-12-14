@@ -15,6 +15,7 @@ use editor::{
     Editor, EditorEvent, EditorSettingsScrollbarProxy, MAX_TAB_TITLE_LEN, MultiBufferOffset,
     SelectionEffects,
 };
+use fs::MTime;
 use futures::future::{FutureExt as _, Shared};
 use gpui::{
     Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
@@ -27,6 +28,7 @@ use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
     MarkdownOptions, MarkdownStyle,
 };
+use project::project_settings::ProjectSettings;
 use project::search::SearchQuery;
 use project::{Project, ProjectPath, image_store};
 use settings::{
@@ -233,7 +235,11 @@ impl MarkdownViewMode {
 
     fn remember_as_last_used(self, cx: &mut App) {
         Self::load_last_used(cx);
-        cx.global_mut::<LastUsedViewMode>().mode = Some(self);
+        let last_used = cx.global_mut::<LastUsedViewMode>();
+        if last_used.mode == Some(self) {
+            return;
+        }
+        last_used.mode = Some(self);
         let key_value_store = KeyValueStore::global(cx);
         db::write_and_log(cx, move || async move {
             key_value_store
@@ -305,6 +311,9 @@ impl MarkdownPreviewView {
                 {
                     return;
                 }
+                if !Self::is_markdown_editor(&editor, cx) {
+                    return;
+                }
                 // Moving a tab to another pane adds its editor again. The last picked mode only
                 // applies to an editor's first tab, while a configured setting applies to every
                 // one, as it always has.
@@ -323,6 +332,9 @@ impl MarkdownPreviewView {
                         load.await;
                         workspace
                             .update_in(cx, |workspace, window, cx| {
+                                if workspace.is_restoring() {
+                                    return;
+                                }
                                 Self::open_in_view_mode(workspace, item.as_ref(), window, cx);
                             })
                             .ok();
@@ -3054,47 +3066,48 @@ impl SerializableItem for MarkdownPreviewView {
     ) -> Task<Result<Entity<Self>>> {
         let db = persistence::MarkdownPreviewDb::global(cx);
         window.spawn(cx, async move |cx| {
-            let (abs_path, mode_value, show_source) = db
+            let (abs_path, mode_value, show_source, contents, mtime_seconds, mtime_nanos) = db
                 .get_preview(item_id, workspace_id)?
                 .context("No markdown preview entry found")?;
             let mode = MarkdownPreviewMode::from_db(mode_value);
 
-            let restored_editor = cx
-                .update(|window, cx| {
-                    <Editor as SerializableItem>::deserialize(
-                        project.clone(),
-                        workspace.clone(),
-                        workspace_id,
-                        item_id,
-                        window,
-                        cx,
-                    )
-                })?
-                .await;
-            let editor = match restored_editor {
-                Ok(editor) => editor,
-                // Previews stored before their source's edits were kept have only the path.
-                Err(error) => {
-                    log::debug!("Restoring a Markdown preview from its path only: {error:#}");
-                    let (worktree, relative_path) = project
-                        .update(cx, |project, cx| {
-                            project.find_or_create_worktree(abs_path.clone(), false, cx)
-                        })
-                        .await
-                        .context("Path not found")?;
-                    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
-                    let project_path = ProjectPath {
-                        worktree_id,
-                        path: relative_path,
-                    };
-                    let buffer = project
-                        .update(cx, |project, cx| project.open_buffer(project_path, cx))
-                        .await?;
-                    cx.update(|window, cx| {
-                        cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx))
-                    })?
-                }
+            let (worktree, relative_path) = project
+                .update(cx, |project, cx| {
+                    project.find_or_create_worktree(abs_path.clone(), false, cx)
+                })
+                .await
+                .context("Path not found")?;
+            let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+            let project_path = ProjectPath {
+                worktree_id,
+                path: relative_path,
             };
+            let buffer = project
+                .update(cx, |project, cx| project.open_buffer(project_path, cx))
+                .await?;
+            let restore_unsaved_buffers = cx.update(|_, cx| {
+                ProjectSettings::get_global(cx)
+                    .session
+                    .restore_unsaved_buffers
+            })?;
+            if let Some(contents) = contents.filter(|_| restore_unsaved_buffers) {
+                let mtime = mtime_seconds.zip(mtime_nanos).map(|(seconds, nanos)| {
+                    MTime::from_seconds_and_nanos(seconds as u64, nanos as u32)
+                });
+                buffer.update(cx, |buffer, cx| {
+                    // With the saved mtime restored, a later change on disk shows as a conflict.
+                    if mtime.is_some() {
+                        buffer.did_reload(buffer.version(), buffer.line_ending(), mtime, cx);
+                    }
+                    buffer.set_text(contents, cx);
+                    if let Some(entry) = buffer.peek_undo_stack() {
+                        buffer.forget_transaction(entry.transaction_id());
+                    }
+                });
+            }
+            let editor = cx.update(|window, cx| {
+                cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx))
+            })?;
 
             cx.update(|window, cx| {
                 let language_registry = project.read(cx).languages().clone();
@@ -3131,17 +3144,19 @@ impl SerializableItem for MarkdownPreviewView {
     ) -> Option<Task<Result<()>>> {
         let workspace_id = workspace.database_id()?;
         let editor = self.active_editor.as_ref()?.editor.clone();
-        // The source's unsaved edits are stored the way an editor tab stores them, under this
-        // preview's item id, so quitting can restore them too.
-        let source_task = editor.update(cx, |editor, cx| {
-            SerializableItem::serialize(editor, workspace, item_id, closing, cx)
-        });
-        // Without them stored, quitting must ask to save them instead of dropping them.
-        if closing && self.is_dirty(cx) && source_task.is_none() {
+        let restore_unsaved_buffers = ProjectSettings::get_global(cx)
+            .session
+            .restore_unsaved_buffers;
+        // Only the tab reporting the file's unsaved changes stores them, so a restore never
+        // applies an older copy kept by another tab of the file.
+        let stores_unsaved_edits = self.is_dirty(cx);
+        // Without the edits stored, quitting must ask to save them instead of dropping them.
+        if closing && stores_unsaved_edits && !restore_unsaved_buffers {
             return None;
         }
         let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
-        let file = buffer.read(cx).file()?;
+        let buffer = buffer.read(cx);
+        let file = buffer.file()?;
         let worktree_id = file.worktree_id(cx);
         let abs_path = workspace
             .project()
@@ -3149,16 +3164,26 @@ impl SerializableItem for MarkdownPreviewView {
             .worktree_for_id(worktree_id, cx)?
             .read(cx)
             .absolutize(file.path());
+        let snapshot = (stores_unsaved_edits && restore_unsaved_buffers).then(|| buffer.snapshot());
+        let mtime = buffer
+            .saved_mtime()
+            .and_then(|mtime| mtime.to_seconds_and_nanos_for_persistence());
         let mode = self.mode.to_db();
         let show_source = self.show_source;
         let db = persistence::MarkdownPreviewDb::global(cx);
         Some(cx.background_spawn(async move {
-            db.save_preview(item_id, workspace_id, abs_path, mode, show_source)
-                .await?;
-            if let Some(source_task) = source_task {
-                source_task.await?;
-            }
-            Ok(())
+            let contents = snapshot.map(|snapshot| snapshot.text());
+            db.save_preview(
+                item_id,
+                workspace_id,
+                abs_path,
+                mode,
+                show_source,
+                contents,
+                mtime.map(|(seconds, _)| seconds as i64),
+                mtime.map(|(_, nanos)| nanos as i64),
+            )
+            .await
         }))
     }
 
@@ -3167,6 +3192,8 @@ impl SerializableItem for MarkdownPreviewView {
             event,
             MarkdownPreviewEvent::SourceEditorChanged
                 | MarkdownPreviewEvent::SourceFileHandleChanged
+                | MarkdownPreviewEvent::SourceDirtyChanged
+                | MarkdownPreviewEvent::SourceEdited
                 | MarkdownPreviewEvent::ViewModeChanged
         )
     }
@@ -3203,6 +3230,11 @@ mod persistence {
             sql!(
                 ALTER TABLE markdown_previews ADD COLUMN show_source INTEGER NOT NULL DEFAULT 0;
             ),
+            sql!(
+                ALTER TABLE markdown_previews ADD COLUMN contents TEXT;
+                ALTER TABLE markdown_previews ADD COLUMN mtime_seconds INTEGER;
+                ALTER TABLE markdown_previews ADD COLUMN mtime_nanos INTEGER;
+            ),
         ];
     }
 
@@ -3215,16 +3247,19 @@ mod persistence {
                 workspace_id: WorkspaceId,
                 abs_path: PathBuf,
                 mode: i64,
-                show_source: bool
+                show_source: bool,
+                contents: Option<String>,
+                mtime_seconds: Option<i64>,
+                mtime_nanos: Option<i64>
             ) -> Result<()> {
-                INSERT OR REPLACE INTO markdown_previews(item_id, workspace_id, abs_path, mode, show_source)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO markdown_previews(item_id, workspace_id, abs_path, mode, show_source, contents, mtime_seconds, mtime_nanos)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             }
         }
 
         query! {
-            pub fn get_preview(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<(PathBuf, i64, bool)>> {
-                SELECT abs_path, mode, show_source
+            pub fn get_preview(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<(PathBuf, i64, bool, Option<String>, Option<i64>, Option<i64>)>> {
+                SELECT abs_path, mode, show_source, contents, mtime_seconds, mtime_nanos
                 FROM markdown_previews
                 WHERE item_id = ? AND workspace_id = ?
             }
@@ -4505,16 +4540,26 @@ mod tests {
                 );
             })
             .unwrap();
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
 
         multi_workspace
             .update(cx, |_, window, cx| {
                 editor.update(cx, |editor, cx| editor.insert("More ", window, cx));
             })
             .unwrap();
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
         cx.run_until_parked();
         assert!(
             cx.read(|cx| active.is_dirty(cx)),
             "the tab reports the source's unsaved changes"
+        );
+        assert!(
+            stored_unsaved_edits(cx, &multi_workspace, &preview)
+                .is_some_and(|contents| contents.starts_with("More ")),
+            "edits are stored as they're made, so a crash keeps them"
         );
         cx.read(|cx| {
             let searchable = active.to_searchable_item_handle(cx).unwrap();
@@ -5018,6 +5063,35 @@ mod tests {
                 "exactly one tab of the file reports its unsaved changes"
             );
         });
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        let stored_by_preview = stored_unsaved_edits(cx, &multi_workspace, &preview);
+        let stored_by_clone = stored_unsaved_edits(cx, &multi_workspace, &clone);
+        assert!(
+            stored_by_preview.is_some() != stored_by_clone.is_some(),
+            "only the tab reporting the unsaved changes stores them, so no older copy can win a restore"
+        );
+    }
+
+    fn stored_unsaved_edits(
+        cx: &mut TestAppContext,
+        multi_workspace: &WindowHandle<MultiWorkspace>,
+        preview: &Entity<MarkdownPreviewView>,
+    ) -> Option<String> {
+        let workspace_id = multi_workspace
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.workspace().read(cx).database_id().unwrap()
+            })
+            .unwrap();
+        let item_id = preview.entity_id().as_u64();
+        cx.update(|cx| {
+            super::persistence::MarkdownPreviewDb::global(cx)
+                .get_preview(item_id, workspace_id)
+                .unwrap()
+                .expect("the preview is stored")
+                .3
+        })
     }
 
     #[gpui::test]
