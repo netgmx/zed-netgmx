@@ -5827,8 +5827,8 @@ impl GitPanel {
             let project = self.project.read(cx);
             let modified_time = |repo_path: &RepoPath| {
                 let project_path = repo.repo_path_to_project_path(repo_path, cx)?;
-                let mtime = project.entry_for_path(&project_path, cx)?.mtime?;
-                Some(mtime.timestamp_for_user())
+                let entry_modified_time = project.entry_for_path(&project_path, cx)?.mtime?;
+                Some(entry_modified_time.timestamp_for_user())
             };
             let sort_entries = |entries: &mut Vec<GitStatusEntry>| match sort_by {
                 GitPanelSortBy::Path => entries.sort_by(|a, b| a.repo_path.cmp(&b.repo_path)),
