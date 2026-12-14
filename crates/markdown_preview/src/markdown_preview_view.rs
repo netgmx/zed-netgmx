@@ -214,18 +214,21 @@ impl MarkdownViewMode {
                 if last_used.mode.is_none() {
                     last_used.mode = mode;
                 }
+                last_used.loaded = true;
             });
         });
         cx.set_global(LastUsedViewMode {
             mode: None,
+            loaded: false,
             load: load.shared(),
         });
     }
 
     /// Resolves once the last picked mode is known, or is `None` if it already is.
     fn pending_load(cx: &App) -> Option<Shared<Task<()>>> {
-        let load = &cx.try_global::<LastUsedViewMode>()?.load;
-        load.peek().is_none().then(|| load.clone())
+        // Not `Shared::peek`, which stays empty until something awaits the load.
+        let last_used = cx.try_global::<LastUsedViewMode>()?;
+        (!last_used.loaded).then(|| last_used.load.clone())
     }
 
     fn remember_as_last_used(self, cx: &mut App) {
@@ -242,6 +245,7 @@ impl MarkdownViewMode {
 
 struct LastUsedViewMode {
     mode: Option<MarkdownViewMode>,
+    loaded: bool,
     load: Shared<Task<()>>,
 }
 
@@ -257,6 +261,11 @@ struct EditorState {
 struct SuppressedAutoPreviews(HashSet<EntityId>);
 
 impl Global for SuppressedAutoPreviews {}
+
+#[derive(Default)]
+struct SeenEditors(HashSet<EntityId>);
+
+impl Global for SeenEditors {}
 
 #[derive(Clone, Copy, Debug)]
 pub enum MarkdownPreviewEvent {
@@ -276,6 +285,7 @@ enum PreviewLinkTarget {
 impl MarkdownPreviewView {
     pub fn register(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         cx.default_global::<SuppressedAutoPreviews>();
+        cx.default_global::<SeenEditors>();
         MarkdownViewMode::load_last_used(cx);
         let workspace_entity = cx.entity();
         cx.subscribe_in(
@@ -285,11 +295,21 @@ impl MarkdownPreviewView {
                 let workspace::Event::ItemAdded { item } = event else {
                     return;
                 };
+                let Some(editor) = item.downcast::<Editor>() else {
+                    return;
+                };
                 if cx
-                    .global_mut::<SuppressedAutoPreviews>()
+                    .global::<SuppressedAutoPreviews>()
                     .0
-                    .contains(&item.item_id())
+                    .contains(&editor.entity_id())
                 {
+                    return;
+                }
+                // Moving a tab to another pane adds its editor again. The last picked mode only
+                // applies to an editor's first tab, while a configured setting applies to every
+                // one, as it always has.
+                let first_tab = Self::note_editor_seen(&editor, cx);
+                if !first_tab && MarkdownViewMode::open_in_preview_set_by_user(cx).is_none() {
                     return;
                 }
                 if workspace.is_restoring() {
@@ -372,6 +392,15 @@ impl MarkdownPreviewView {
         }
         let view_mode = MarkdownViewMode::for_new_files(cx);
         if view_mode == MarkdownViewMode::Edit {
+            return;
+        }
+        // A copy split off an editor tab, like any other editor of a file already open for
+        // editing, stays an editor.
+        let buffer = editor.read(cx).buffer().read(cx).as_singleton();
+        if workspace.items_of_type::<Editor>(cx).any(|other_editor| {
+            other_editor != editor
+                && other_editor.read(cx).buffer().read(cx).as_singleton() == buffer
+        }) {
             return;
         }
         let Some(pane) = workspace.pane_for_item_id(item.item_id()) else {
@@ -698,6 +727,36 @@ impl MarkdownPreviewView {
         });
     }
 
+    /// Keeps `ItemAdded` from giving the editor a view mode for the rest of its life.
+    fn suppress_auto_preview(editor: &Entity<Editor>, cx: &mut App) {
+        let editor_id = editor.entity_id();
+        if cx
+            .global_mut::<SuppressedAutoPreviews>()
+            .0
+            .insert(editor_id)
+        {
+            cx.observe_release(editor, move |_, cx| {
+                cx.global_mut::<SuppressedAutoPreviews>()
+                    .0
+                    .remove(&editor_id);
+            })
+            .detach();
+        }
+    }
+
+    /// Returns whether this is the first time `ItemAdded` saw the editor.
+    fn note_editor_seen(editor: &Entity<Editor>, cx: &mut App) -> bool {
+        let editor_id = editor.entity_id();
+        if !cx.global_mut::<SeenEditors>().0.insert(editor_id) {
+            return false;
+        }
+        cx.observe_release(editor, move |_, cx| {
+            cx.global_mut::<SeenEditors>().0.remove(&editor_id);
+        })
+        .detach();
+        true
+    }
+
     fn add_source_editor(
         workspace: &mut Workspace,
         editor: Entity<Editor>,
@@ -705,17 +764,8 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        let editor_entity_id = editor.entity_id();
-        // Re-adding the source emits `ItemAdded`; suppress its automatic preview for the editor's lifetime.
-        cx.global_mut::<SuppressedAutoPreviews>()
-            .0
-            .insert(editor_entity_id);
-        App::observe_release(cx, &editor, move |_, cx| {
-            cx.global_mut::<SuppressedAutoPreviews>()
-                .0
-                .remove(&editor_entity_id);
-        })
-        .detach();
+        // Re-adding the source emits `ItemAdded`, which must not turn it back into a preview.
+        Self::suppress_auto_preview(&editor, cx);
         workspace.add_item(pane.clone(), Box::new(editor), None, true, true, window, cx);
     }
 
@@ -1207,7 +1257,11 @@ impl MarkdownPreviewView {
                     preview.read(cx).mode == MarkdownPreviewMode::Default
                         && preview.read(cx).is_previewing(&buffer, cx)
                 }
-                None => item.project_item_model_ids(cx).contains(&buffer_id),
+                // Multibuffers, like search results, can drop the buffer without a tab change.
+                None => {
+                    item.buffer_kind(cx) == ItemBufferKind::Singleton
+                        && item.project_item_model_ids(cx).contains(&buffer_id)
+                }
             }
         })
     }
@@ -1241,7 +1295,11 @@ impl MarkdownPreviewView {
                         && preview.entity_id() < preview_id
                         && other_preview.is_previewing(&buffer, cx)
                 }
-                None => item.project_item_model_ids(cx).contains(&buffer_id),
+                // Multibuffers, like search results, can drop the buffer without a tab change.
+                None => {
+                    item.buffer_kind(cx) == ItemBufferKind::Singleton
+                        && item.project_item_model_ids(cx).contains(&buffer_id)
+                }
             }
         })
     }
@@ -5048,6 +5106,90 @@ mod tests {
             cx.read(|cx| preview.read(cx).is_dirty(cx)),
             "closing or quitting must ask about the edits"
         );
+    }
+
+    #[gpui::test]
+    async fn moving_or_splitting_an_editor_tab_keeps_it_an_editor(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) =
+            markdown_workspace(cx, json!({ "a.md": "# A\n", "b.md": "# B\n" }), false).await;
+        let a_editor = open_project_file(cx, &project, &multi_workspace, "a.md", None, true)
+            .await
+            .downcast::<Editor>()
+            .unwrap();
+        let b_item = open_project_file(cx, &project, &multi_workspace, "b.md", None, true).await;
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    MarkdownPreviewView::set_view_mode(
+                        workspace,
+                        b_item.as_ref(),
+                        MarkdownViewMode::Preview,
+                        window,
+                        cx,
+                    );
+                    workspace.activate_item(&a_editor, true, true, window, cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let first_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let empty_pane = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.split_pane(
+                        first_pane.clone(),
+                        workspace::SplitDirection::Right,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace::move_item(
+                    &first_pane,
+                    &empty_pane,
+                    a_editor.entity_id(),
+                    0,
+                    true,
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace.pane_for(&a_editor) == Some(empty_pane.clone()),
+                "a moved editor tab stays an editor"
+            );
+        });
+
+        let clone_pane = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.split_and_clone(
+                        empty_pane.clone(),
+                        workspace::SplitDirection::Right,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        clone_pane.read_with(cx, |pane, _| {
+            assert!(
+                pane.active_item()
+                    .and_then(|item| item.downcast::<Editor>())
+                    .is_some(),
+                "a copy split off an editor tab stays an editor"
+            );
+        });
     }
 
     #[gpui::test]

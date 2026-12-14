@@ -10093,7 +10093,7 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Open Markdown Files in Preview",
-                description: "Whether to open Markdown files in the preview or the editor. When not set, files open in the view last picked with the toolbar switch.",
+                description: "Whether to open Markdown files in the preview or the editor. When not set, files open in the view last picked with the toolbar switch; Reset to Default returns to that.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("markdown_preview.open_markdown_files_in_preview"),
