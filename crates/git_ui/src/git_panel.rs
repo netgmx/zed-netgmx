@@ -1283,6 +1283,7 @@ pub struct GitPanel {
     tracked_staged_count: usize,
     section_file_counts: HashMap<Section, usize>,
     update_visible_entries_task: Task<()>,
+    modified_order_refresh_task: Option<Task<()>>,
     reopen_commit_buffer_task: Task<()>,
     pub(crate) workspace: WeakEntity<Workspace>,
     context_menu: Option<GitPanelContextMenu>,
@@ -1378,7 +1379,6 @@ impl From<&Arc<InitialGraphCommitData>> for CommitHistoryEntry {
     }
 }
 
-/// The History tab's view of a single commit: its message and changed files.
 struct HistoryCommitDetail {
     sha: Oid,
     repository: WeakEntity<Repository>,
@@ -1670,6 +1670,15 @@ impl GitPanel {
             )
             .detach();
 
+            // Saving a file that is already modified changes no git status, so without this the
+            // "Date Modified" order would only refresh on the next status change.
+            cx.subscribe_in(&project, window, |this, _, event, window, cx| {
+                if let project::Event::WorktreeUpdatedEntries(..) = event {
+                    this.refresh_modified_order(window, cx);
+                }
+            })
+            .detach();
+
             let mut this = Self {
                 active_repository,
                 commit_editor,
@@ -1714,6 +1723,7 @@ impl GitPanel {
                 tracked_staged_count: 0,
                 section_file_counts: HashMap::default(),
                 update_visible_entries_task: Task::ready(()),
+                modified_order_refresh_task: None,
                 reopen_commit_buffer_task: Task::ready(()),
                 show_placeholders: false,
                 local_committer: None,
@@ -5459,6 +5469,26 @@ impl GitPanel {
         self.schedule_visible_entries_update(window, cx);
     }
 
+    // Throttled rather than debounced, and kept apart from `update_visible_entries_task`: a file
+    // written more often than the debounce would otherwise postpone every refresh, status
+    // changes included, for as long as the writes go on.
+    fn refresh_modified_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modified_order_refresh_task.is_some()
+            || matches!(self.view_mode, GitPanelViewMode::Tree(_))
+            || GitPanelSettings::get_global(cx).sort_by != GitPanelSortBy::Modified
+        {
+            return;
+        }
+        self.modified_order_refresh_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(UPDATE_DEBOUNCE).await;
+            this.update_in(cx, |this, window, cx| {
+                this.modified_order_refresh_task = None;
+                this.update_visible_entries(window, cx);
+            })
+            .ok();
+        }));
+    }
+
     fn schedule_visible_entries_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = cx.entity().downgrade();
         self.update_visible_entries_task = cx.spawn_in(window, async move |_, cx| {
@@ -7930,16 +7960,17 @@ impl GitPanel {
     }
 
     /// Shows the commit's details in the History tab with `selected_file` highlighted,
-    /// leaving focus where it is. Does nothing for a repository the panel isn't showing.
+    /// leaving focus where it is. Returns false, changing nothing, for a repository the panel
+    /// isn't showing.
     pub(crate) fn show_commit_in_history(
         &mut self,
         sha: Oid,
         repository: &Entity<Repository>,
         selected_file: Option<usize>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.active_repository.as_ref() != Some(repository) {
-            return;
+            return false;
         }
         self.switch_tab(GitPanelTab::History, cx);
         if self
@@ -7953,6 +7984,7 @@ impl GitPanel {
             detail.selected_file = selected_file;
         }
         cx.notify();
+        true
     }
 
     fn switch_tab(&mut self, tab: GitPanelTab, cx: &mut Context<Self>) {
@@ -11725,7 +11757,7 @@ mod tests {
                 .active_repository
                 .clone()
                 .expect("panel should have a repository");
-            panel.show_commit_in_history(middle_sha, &repository, Some(0), cx);
+            assert!(panel.show_commit_in_history(middle_sha, &repository, Some(0), cx));
         });
         test.cx.run_until_parked();
 

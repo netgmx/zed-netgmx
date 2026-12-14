@@ -378,16 +378,18 @@ impl CommitView {
                         if let Some(shown_file_index) = shown_file_index
                             && let Ok(sha) = commit_sha.parse::<git::Oid>()
                         {
-                            workspace.open_panel::<GitPanel>(window, cx);
                             if let Some(git_panel) = workspace.panel::<GitPanel>(cx) {
-                                git_panel.update(cx, |git_panel, cx| {
+                                let shown = git_panel.update(cx, |git_panel, cx| {
                                     git_panel.show_commit_in_history(
                                         sha,
                                         &repo,
                                         Some(shown_file_index),
                                         cx,
-                                    );
+                                    )
                                 });
+                                if shown {
+                                    workspace.open_panel::<GitPanel>(window, cx);
+                                }
                             }
                         }
                     })
@@ -956,7 +958,7 @@ impl CommitView {
         repo_path: &RepoPath,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let path_style = PathStyle::local();
+        let path_style = self.repository.read(cx).path_style;
         let file_name = repo_path
             .file_name()
             .map(|name| name.to_string())
