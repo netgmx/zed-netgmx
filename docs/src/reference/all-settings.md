@@ -4247,7 +4247,7 @@ Changes apply without restarting Zed.
 - `font_family`: Font family for preview text, or `null` to use `ui_font_family`.
 - `code_font_family`: Font family for code blocks and inline code, or `null` to use `buffer_font_family`.
 - `heading_font_weight`: Font weight for headings in CSS units, from `100` to `900`.
-- `open_markdown_files_in_preview`: Whether to open Markdown files in the rendered preview automatically.
+- `open_markdown_files_in_preview`: Whether to open Markdown files in the rendered preview (`true`) or the editor (`false`). When not set in your settings, files open in the view last picked with the toolbar's Edit / Preview / Split switch.
 - `limit_content_width`: Whether to constrain and center preview content using `max_width`.
 - `max_width`: Maximum content width in pixels when `limit_content_width` is enabled.
 

@@ -1369,7 +1369,8 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: 600
     pub heading_font_weight: Option<FontWeightContent>,
-    /// Whether to automatically open Markdown files in the preview.
+    /// Whether to open Markdown files in the preview (true) or the editor (false). When not set,
+    /// files open in the view last picked with the toolbar's Edit / Preview / Split switch.
     ///
     /// Default: false
     pub open_markdown_files_in_preview: Option<bool>,
