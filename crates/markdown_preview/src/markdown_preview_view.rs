@@ -163,27 +163,34 @@ impl MarkdownViewMode {
     }
 
     // The resolved setting always has a value from the defaults, which must not override the last
-    // picked mode, so the user's layers are read in the order the settings store applies them.
+    // picked mode, so the layers above the defaults are read in the order the settings store
+    // applies them, last one first.
     fn open_in_preview_set_by_user(cx: &App) -> Option<bool> {
-        let user_settings = cx.global::<SettingsStore>().raw_user_settings()?;
+        let store = cx.global::<SettingsStore>();
         let pick = |content: &SettingsContent| {
             content
                 .markdown_preview
                 .as_ref()?
                 .open_markdown_files_in_preview
         };
-        let profile = user_settings.for_profile(cx);
-        if let Some(value) = profile.and_then(|profile| pick(&profile.settings)) {
+        if let Some(value) = store.raw_server_settings().and_then(pick) {
             return Some(value);
         }
-        if profile.is_some_and(|profile| profile.base == ProfileBase::Default) {
-            return None;
-        }
-        user_settings
-            .for_os()
-            .and_then(pick)
-            .or_else(|| user_settings.for_release_channel().and_then(pick))
-            .or_else(|| pick(&user_settings.content))
+        let user_value = store.raw_user_settings().and_then(|user_settings| {
+            let profile = user_settings.for_profile(cx);
+            if let Some(value) = profile.and_then(|profile| pick(&profile.settings)) {
+                return Some(value);
+            }
+            if profile.is_some_and(|profile| profile.base == ProfileBase::Default) {
+                return None;
+            }
+            user_settings
+                .for_os()
+                .and_then(pick)
+                .or_else(|| user_settings.for_release_channel().and_then(pick))
+                .or_else(|| pick(&user_settings.content))
+        });
+        user_value.or_else(|| store.raw_global_settings().and_then(pick))
     }
 
     // Read off the main thread, so a slow database can't stall opening the first file.
@@ -461,10 +468,10 @@ impl MarkdownPreviewView {
         }
         match (item.downcast::<MarkdownPreviewView>(), target) {
             (Some(preview), MarkdownViewMode::Edit) => {
-                let Some(editor) = preview.read(cx).source_editor() else {
+                if preview.read(cx).source_editor().is_none() {
                     return;
-                };
-                Self::replace_with_source_editor(workspace, &preview, editor, &pane, window, cx);
+                }
+                Self::replace_with_source_editor(workspace, &preview, &pane, window, cx);
             }
             (Some(preview), _) => {
                 Self::show_source_beside(
@@ -565,7 +572,8 @@ impl MarkdownPreviewView {
     }
 
     // Previews split off one another share a source editor, which can be drawn in one place
-    // only, so a second preview showing it gets an editor of its own for the same buffer.
+    // only, so a preview about to draw it while another shows it gets an editor of its own for
+    // the same buffer.
     fn take_source_from_other_previews(
         workspace: &mut Workspace,
         preview: &Entity<Self>,
@@ -636,11 +644,14 @@ impl MarkdownPreviewView {
     fn replace_with_source_editor(
         workspace: &mut Workspace,
         preview: &Entity<Self>,
-        editor: Entity<Editor>,
         pane: &Entity<Pane>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        Self::take_source_from_other_previews(workspace, preview, window, cx);
+        let Some(editor) = preview.read(cx).source_editor() else {
+            return;
+        };
         if !workspace.activate_item(&editor, true, true, window, cx) {
             Self::add_source_editor(workspace, editor, pane, window, cx);
         }
@@ -1562,13 +1573,9 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self
-            .active_editor
-            .as_ref()
-            .map(|state| state.editor.clone())
-        else {
+        if self.active_editor.is_none() {
             return;
-        };
+        }
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
@@ -1579,7 +1586,7 @@ impl MarkdownPreviewView {
                 let Some(pane) = workspace.pane_for(&preview) else {
                     return;
                 };
-                Self::replace_with_source_editor(workspace, &preview, editor, &pane, window, cx);
+                Self::replace_with_source_editor(workspace, &preview, &pane, window, cx);
             });
         });
     }
@@ -4558,13 +4565,23 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(active_mode(cx), Some(MarkdownViewMode::Edit));
 
-        cx.update(|cx| set_auto_preview_enabled(cx, true));
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_global_settings(
+                        r#"{"markdown_preview":{"open_markdown_files_in_preview":true}}"#,
+                        cx,
+                    )
+                    .result()
+                    .unwrap();
+            });
+        });
         open_project_file(cx, &project, &multi_workspace, "d.md", None, true).await;
         cx.run_until_parked();
         assert_eq!(
             active_mode(cx),
             Some(MarkdownViewMode::Preview),
-            "a configured setting wins over the last picked mode"
+            "a setting from any layer above the defaults wins over the last picked mode"
         );
     }
 
@@ -4695,6 +4712,10 @@ mod tests {
                 .unwrap()
         });
         let shared_source = preview.read_with(cx, |preview, _| preview.source_editor().unwrap());
+        assert_eq!(
+            clone.read_with(cx, |clone, _| clone.source_editor()),
+            Some(shared_source.clone())
+        );
         multi_workspace
             .update(cx, |multi_workspace, window, cx| {
                 shared_source.update(cx, |editor, cx| editor.insert("Shared ", window, cx));
@@ -4803,6 +4824,63 @@ mod tests {
                 pane.preview_item_id(),
                 None,
                 "an edit keeps the tab, so it isn't replaced without a prompt"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn switching_a_split_copy_to_edit_gives_its_tab_its_own_editor(cx: &mut TestAppContext) {
+        let (multi_workspace, _) = open_markdown_file(cx, "note.md", "# Note\n").await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+        let set_mode = |item: &dyn ItemHandle, mode: MarkdownViewMode, cx: &mut TestAppContext| {
+            multi_workspace
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace
+                        .workspace()
+                        .clone()
+                        .update(cx, |workspace, cx| {
+                            MarkdownPreviewView::set_view_mode(workspace, item, mode, window, cx);
+                        })
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        set_mode(&preview, MarkdownViewMode::Split, cx);
+        let new_pane = multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                workspace.update(cx, |workspace, cx| {
+                    workspace.split_and_clone(
+                        workspace.active_pane().clone(),
+                        workspace::SplitDirection::Right,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let clone = new_pane.read_with(cx, |pane, _| {
+            pane.active_item()
+                .and_then(|item| item.downcast::<MarkdownPreviewView>())
+                .unwrap()
+        });
+        set_mode(&clone, MarkdownViewMode::Edit, cx);
+
+        let tab_editor = new_pane.read_with(cx, |pane, _| {
+            pane.active_item()
+                .and_then(|item| item.downcast::<Editor>())
+                .unwrap()
+        });
+        cx.read(|cx| {
+            assert!(preview.read(cx).shows_source());
+            assert_ne!(
+                preview.read(cx).source_editor(),
+                Some(tab_editor),
+                "an editor can be drawn in one place only"
             );
         });
     }

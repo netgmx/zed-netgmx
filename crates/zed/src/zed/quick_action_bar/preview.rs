@@ -6,7 +6,6 @@ use ui::{Tooltip, prelude::*, text_for_keystroke};
 
 use super::QuickActionBar;
 
-// Markdown files get their own Edit / Preview / Split switch (`MarkdownViewModeToolbar`).
 enum PreviewTarget {
     Svg(Entity<MultiBuffer>),
     TabularData(Entity<Editor>),

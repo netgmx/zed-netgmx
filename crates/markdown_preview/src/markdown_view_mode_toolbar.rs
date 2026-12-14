@@ -1,6 +1,7 @@
-use gpui::{Empty, Entity, EventEmitter, Subscription, WeakEntity};
-use language::{Buffer, BufferEvent};
-use ui::{Tooltip, prelude::*};
+use editor::Editor;
+use gpui::{Empty, EventEmitter, Keystroke, Modifiers, Subscription, WeakEntity};
+use language::BufferEvent;
+use ui::{Tooltip, prelude::*, text_for_keystroke};
 use workspace::{
     ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace, item::ItemHandle,
 };
@@ -22,12 +23,10 @@ impl MarkdownViewModeToolbar {
         }
     }
 
-    fn location(buffer: &Entity<Buffer>, cx: &App) -> ToolbarItemLocation {
-        let is_markdown = buffer
-            .read(cx)
-            .language()
-            .is_some_and(|language| language.name() == "Markdown");
-        if is_markdown {
+    // Shown exactly when there's a mode to switch from, so the switch and the modes agree on
+    // what's a Markdown file.
+    fn location(&self, cx: &App) -> ToolbarItemLocation {
+        if self.current_mode(cx).is_some() {
             ToolbarItemLocation::PrimaryRight
         } else {
             ToolbarItemLocation::Hidden
@@ -50,26 +49,69 @@ impl MarkdownViewModeToolbar {
     ) -> impl IntoElement {
         let workspace = self.workspace.clone();
         let active_item = self.active_item.as_ref().map(|item| item.boxed_clone());
+        let opens_to_the_side = mode == MarkdownViewMode::Preview;
         IconButton::new(id, icon)
             .icon_size(IconSize::Small)
             .toggle_state(mode == current_mode)
-            .tooltip(Tooltip::text(tooltip))
+            .tooltip(move |_, cx| {
+                if !opens_to_the_side {
+                    return Tooltip::simple(tooltip, cx);
+                }
+                let alt_click = Keystroke {
+                    key: "click".into(),
+                    modifiers: Modifiers::alt(),
+                    ..Default::default()
+                };
+                Tooltip::with_meta(
+                    tooltip,
+                    None,
+                    format!(
+                        "{} to open in a split",
+                        text_for_keystroke(&alt_click.modifiers, &alt_click.key, cx)
+                    ),
+                    cx,
+                )
+            })
             .on_click(move |_, window, cx| {
                 let Some(item) = active_item.as_ref() else {
                     return;
                 };
+                let to_the_side = opens_to_the_side && window.modifiers().alt;
                 workspace
                     .update(cx, |workspace, cx| {
-                        MarkdownPreviewView::set_view_mode(
-                            workspace,
-                            item.as_ref(),
-                            mode,
-                            window,
-                            cx,
-                        );
+                        if to_the_side {
+                            Self::open_preview_to_the_side(workspace, item.as_ref(), window, cx);
+                        } else {
+                            MarkdownPreviewView::set_view_mode(
+                                workspace,
+                                item.as_ref(),
+                                mode,
+                                window,
+                                cx,
+                            );
+                        }
                     })
                     .ok();
             })
+    }
+
+    fn open_preview_to_the_side(
+        workspace: &mut Workspace,
+        item: &dyn ItemHandle,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let editor = match item.downcast::<MarkdownPreviewView>() {
+            Some(preview) => preview.read(cx).source_editor(),
+            None => item.downcast::<Editor>(),
+        };
+        if let Some(editor) = editor
+            && let Some(pane) = workspace.pane_for(item)
+        {
+            MarkdownPreviewView::open_preview_to_the_side_of_pane(
+                workspace, editor, pane, window, cx,
+            );
+        }
     }
 }
 
@@ -123,14 +165,12 @@ impl ToolbarItemView for MarkdownViewModeToolbar {
             return ToolbarItemLocation::Hidden;
         };
         // A file's language can be detected after its editor becomes active.
-        self._buffer_subscription = Some(cx.subscribe(&buffer, |_, buffer, event, cx| {
+        self._buffer_subscription = Some(cx.subscribe(&buffer, |this, _, event, cx| {
             if matches!(event, BufferEvent::LanguageChanged(_)) {
-                cx.emit(ToolbarItemEvent::ChangeLocation(Self::location(
-                    &buffer, cx,
-                )));
+                cx.emit(ToolbarItemEvent::ChangeLocation(this.location(cx)));
                 cx.notify();
             }
         }));
-        Self::location(&buffer, cx)
+        self.location(cx)
     }
 }

@@ -500,6 +500,16 @@ impl SettingsStore {
         self.user_settings.as_ref()
     }
 
+    /// Get the global settings content, which applies below the user's settings.
+    pub fn raw_global_settings(&self) -> Option<&SettingsContent> {
+        self.global_settings.as_deref()
+    }
+
+    /// Get the settings content from the remote server, which applies above the user's settings.
+    pub fn raw_server_settings(&self) -> Option<&SettingsContent> {
+        self.server_settings.as_deref()
+    }
+
     /// Get the default settings content as a raw JSON value.
     pub fn raw_default_settings(&self) -> &SettingsContent {
         &self.default_settings
