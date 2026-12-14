@@ -273,13 +273,19 @@ struct SeenEditors(HashSet<EntityId>);
 
 impl Global for SeenEditors {}
 
+/// Files being opened from a preview's links as files, such as with Alt held, which must not
+/// turn back into a preview of the file.
+#[derive(Default)]
+struct LinksOpenedAsFiles(Vec<PathBuf>);
+
+impl Global for LinksOpenedAsFiles {}
+
 #[derive(Clone, Copy, Debug)]
 pub enum MarkdownPreviewEvent {
     SourceEditorChanged,
     SourceFileHandleChanged,
     SourceDirtyChanged,
     SourceSelectionsChanged,
-    SourceEdited,
     SourceBufferEdited,
     ViewModeChanged,
 }
@@ -293,6 +299,7 @@ impl MarkdownPreviewView {
     pub fn register(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         cx.default_global::<SuppressedAutoPreviews>();
         cx.default_global::<SeenEditors>();
+        cx.default_global::<LinksOpenedAsFiles>();
         MarkdownViewMode::load_last_used(cx);
         let workspace_entity = cx.entity();
         cx.subscribe_in(
@@ -313,6 +320,10 @@ impl MarkdownPreviewView {
                     return;
                 }
                 if !Self::is_markdown_editor(&editor, cx) {
+                    return;
+                }
+                if Self::is_link_opened_as_file(&editor, cx) {
+                    Self::suppress_auto_preview(&editor, cx);
                     return;
                 }
                 // Moving a tab to another pane adds its editor again. The last picked mode only
@@ -404,9 +415,6 @@ impl MarkdownPreviewView {
             return;
         }
         let view_mode = MarkdownViewMode::for_new_files(cx);
-        if view_mode == MarkdownViewMode::Edit {
-            return;
-        }
         // A copy split off an editor tab, like any other editor of a file already open for
         // editing, stays an editor.
         let buffer = editor.read(cx).buffer().read(cx).as_singleton();
@@ -419,23 +427,49 @@ impl MarkdownPreviewView {
         let Some(pane) = workspace.pane_for_item_id(item.item_id()) else {
             return;
         };
-        // A preview of the file already in the pane keeps the mode it's in.
-        let opens_in_split =
-            match Self::find_existing_independent_preview_item_idx(pane.read(cx), &editor, cx) {
-                Some((existing_preview, _)) => existing_preview.read(cx).show_source,
-                None => view_mode == MarkdownViewMode::Split,
-            };
-        // A dirty editor keeps its tab beside a preview, where its edits stay visible;
-        // Split shows them in the preview's tab instead.
-        let replaces_editor = opens_in_split || !item.is_dirty(cx);
-        let replaces_temporary_editor =
-            replaces_editor && pane.read(cx).is_active_preview_item(item.item_id());
         let activate = workspace.active_pane() == &pane
             && pane
                 .read(cx)
                 .active_item()
                 .is_some_and(|active_item| active_item.item_id() == item.item_id());
         let focus = editor.focus_handle(cx).contains_focused(window, cx);
+        let existing_preview =
+            Self::find_existing_independent_preview_item_idx(pane.read(cx), &editor, cx)
+                .map(|(existing_preview, _)| existing_preview);
+        // A file already open in a preview in another pane is shown there, unless that would
+        // leave this pane, such as a split opened for the file, empty.
+        if existing_preview.is_none()
+            && pane.read(cx).items_len() > 1
+            && let Some(existing_preview) = workspace.panes().iter().find_map(|other_pane| {
+                Self::find_existing_independent_preview_item_idx(other_pane.read(cx), &editor, cx)
+                    .map(|(existing_preview, _)| existing_preview)
+            })
+        {
+            let editor_id = editor.entity_id();
+            pane.update(cx, |pane, cx| {
+                pane.remove_item(editor_id, false, false, window, cx);
+            });
+            if activate {
+                workspace.activate_item(&existing_preview, true, focus, window, cx);
+            }
+            // A jump into the file moves the new editor's cursor, which the preview follows.
+            Self::bind_to_editor(&existing_preview, editor, window, cx);
+            if existing_preview.read(cx).show_source {
+                Self::show_source_beside(workspace, &existing_preview, true, focus, window, cx);
+            }
+            return;
+        }
+        if existing_preview.is_none() && view_mode == MarkdownViewMode::Edit {
+            return;
+        }
+        // A preview of the file already in the pane keeps the mode it's in.
+        let opens_in_split = match &existing_preview {
+            Some(existing_preview) => existing_preview.read(cx).show_source,
+            None => view_mode == MarkdownViewMode::Split,
+        };
+        // A dirty editor keeps its tab beside a new preview, where its edits stay visible;
+        // Split shows them in the preview's tab instead.
+        let replaces_editor = existing_preview.is_some() || opens_in_split || !item.is_dirty(cx);
         let preview = Self::activate_or_add_preview(
             workspace,
             editor.clone(),
@@ -448,15 +482,11 @@ impl MarkdownPreviewView {
         if !replaces_editor {
             return;
         }
-        if !replaces_temporary_editor {
-            Self::carry_pin(&pane, item, &preview, window, cx);
-        }
+        Self::carry_pin(&pane, item, &preview, window, cx);
+        // The preview takes the place of a temporary tab opened by a single click as a regular
+        // tab, since it can't be edited to keep it from the next click's file.
         pane.update(cx, |pane, cx| {
-            if replaces_temporary_editor {
-                pane.replace_preview_item_id(preview.entity_id(), window, cx);
-            } else {
-                pane.remove_item(item.item_id(), false, false, window, cx);
-            }
+            pane.remove_item(item.item_id(), false, false, window, cx);
         });
         // Only once the editor has left its pane, since it can be drawn in one place only.
         // A reused preview binds to the new editor too, as a jump into the file moves that
@@ -552,7 +582,7 @@ impl MarkdownPreviewView {
                 if preview.read(cx).source_editor().is_none() {
                     return;
                 }
-                Self::replace_with_source_editor(workspace, &preview, &pane, window, cx);
+                Self::replace_with_source_editor(workspace, &preview, &pane, false, window, cx);
             }
             (Some(preview), _) => {
                 Self::show_source_beside(
@@ -769,10 +799,13 @@ impl MarkdownPreviewView {
         cx.notify();
     }
 
+    /// `returning_to_source` is "Show Source", which goes back to the source's tab wherever it
+    /// is and closes a pane the preview leaves empty, where switching to Edit keeps the pane.
     fn replace_with_source_editor(
         workspace: &mut Workspace,
         preview: &Entity<Self>,
         pane: &Entity<Pane>,
+        returning_to_source: bool,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
@@ -781,8 +814,14 @@ impl MarkdownPreviewView {
             return;
         };
         match Self::pane_with_tab(workspace, &editor, cx) {
-            Some(editor_pane) if &editor_pane == pane => {
+            Some(editor_pane) if &editor_pane == pane || returning_to_source => {
+                // Removed first, so the empty pane it may leave doesn't take focus back.
+                let preview_id = preview.entity_id();
+                pane.update(cx, |pane, cx| {
+                    pane.remove_item(preview_id, false, returning_to_source, window, cx);
+                });
                 workspace.activate_item(&editor, true, true, window, cx);
+                return;
             }
             // A source with a tab in another pane, such as one beside a preview opened to the
             // side, keeps that tab, and this tab becomes an editor of its own.
@@ -801,7 +840,7 @@ impl MarkdownPreviewView {
         }
         let preview_id = preview.entity_id();
         pane.update(cx, |pane, cx| {
-            pane.remove_item(preview_id, false, false, window, cx);
+            pane.remove_item(preview_id, false, returning_to_source, window, cx);
         });
     }
 
@@ -820,6 +859,26 @@ impl MarkdownPreviewView {
             })
             .detach();
         }
+    }
+
+    fn is_link_opened_as_file(editor: &Entity<Editor>, cx: &App) -> bool {
+        let links_opened_as_files = &cx.global::<LinksOpenedAsFiles>().0;
+        if links_opened_as_files.is_empty() {
+            return false;
+        }
+        let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
+            return false;
+        };
+        let Some(file) = buffer.read(cx).file() else {
+            return false;
+        };
+        let Some(project) = editor.read(cx).project() else {
+            return false;
+        };
+        project
+            .read(cx)
+            .absolute_path(&ProjectPath::from_file(file.as_ref(), cx), cx)
+            .is_some_and(|abs_path| links_opened_as_files.contains(&abs_path))
     }
 
     /// Returns whether this is the first time `ItemAdded` saw the editor.
@@ -1197,15 +1256,6 @@ impl MarkdownPreviewView {
                     }
                     EditorEvent::Edited { .. } => {
                         this.update_markdown_from_active_editor(true, false, window, cx);
-                        // An edit makes a temporary tab permanent, which the source can't do
-                        // for itself while it's in no pane.
-                        let source_has_tab = this
-                            .workspace
-                            .upgrade()
-                            .is_some_and(|workspace| this.source_has_tab(workspace.read(cx)));
-                        if !source_has_tab {
-                            cx.emit(MarkdownPreviewEvent::SourceEdited);
-                        }
                         if let Some(AutosaveSetting::AfterDelay { milliseconds }) =
                             this.source_autosave_setting(cx)
                         {
@@ -1837,7 +1887,7 @@ impl MarkdownPreviewView {
                 let Some(pane) = workspace.pane_for(&preview) else {
                     return;
                 };
-                Self::replace_with_source_editor(workspace, &preview, &pane, window, cx);
+                Self::replace_with_source_editor(workspace, &preview, &pane, true, window, cx);
             });
         });
     }
@@ -2276,9 +2326,23 @@ fn open_preview_path_with_position(
     let workspace_for_error = workspace.clone();
     let task = window.spawn(cx, async move |cx| {
         let opened = if let Some(open_target) = open_target.await {
-            open_resolved_target(&workspace, &open_target, cx)
-                .await
-                .context("opening Markdown preview link")?
+            let abs_path = open_target.path().path.clone();
+            cx.update(|_, cx| {
+                cx.default_global::<LinksOpenedAsFiles>()
+                    .0
+                    .push(abs_path.clone());
+            })?;
+            let opened = open_resolved_target(&workspace, &open_target, cx).await;
+            cx.update(|_, cx| {
+                let links_opened_as_files = &mut cx.default_global::<LinksOpenedAsFiles>().0;
+                if let Some(index) = links_opened_as_files
+                    .iter()
+                    .position(|path| path == &abs_path)
+                {
+                    links_opened_as_files.remove(index);
+                }
+            })?;
+            opened.context("opening Markdown preview link")?
         } else {
             false
         };
@@ -2647,9 +2711,6 @@ impl Item for MarkdownPreviewView {
             }
             MarkdownPreviewEvent::SourceSelectionsChanged => {
                 f(workspace::item::ItemEvent::UpdateBreadcrumbs);
-            }
-            MarkdownPreviewEvent::SourceEdited => {
-                f(workspace::item::ItemEvent::Edit);
             }
             MarkdownPreviewEvent::SourceBufferEdited | MarkdownPreviewEvent::ViewModeChanged => {}
         }
@@ -5205,63 +5266,86 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn editing_in_a_temporary_split_tab_keeps_it(cx: &mut TestAppContext) {
+    async fn reopening_a_previewed_file_shows_its_preview(cx: &mut TestAppContext) {
         let (project, workspace, multi_workspace) =
-            markdown_workspace(cx, json!({ "note.md": "# Note\n" }), false).await;
-        cx.update(|cx| {
-            settings::SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings.preview_tabs.get_or_insert_default().enabled = Some(true);
-                });
-            });
-            MarkdownViewMode::Split.remember_as_last_used(cx);
-        });
+            markdown_workspace(cx, json!({ "a.md": "# A\n", "b.txt": "B\n" }), false).await;
+        let a_editor = open_project_file(cx, &project, &multi_workspace, "a.md", None, true).await;
         multi_workspace
             .update(cx, |_, window, cx| {
                 workspace.update(cx, |workspace, cx| {
-                    workspace.open_path_preview(
-                        test_project_path(&project, "note.md", cx),
-                        None,
-                        true,
-                        true,
-                        true,
+                    MarkdownPreviewView::set_view_mode(
+                        workspace,
+                        a_editor.as_ref(),
+                        MarkdownViewMode::Preview,
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (first_pane, preview) = workspace.read_with(cx, |workspace, cx| {
+            (
+                workspace.active_pane().clone(),
+                workspace.active_item_as::<MarkdownPreviewView>(cx).unwrap(),
+            )
+        });
+        // Picked on another file, Edit applies only to files not open in a preview.
+        cx.update(|cx| MarkdownViewMode::Edit.remember_as_last_used(cx));
+
+        open_project_file(cx, &project, &multi_workspace, "a.md", None, true).await;
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.items_of_type::<Editor>(cx).count(), 0);
+            assert_eq!(first_pane.read(cx).items_len(), 1);
+            assert_eq!(
+                workspace.active_item(cx).unwrap().item_id(),
+                preview.entity_id(),
+                "reopening the file in the preview's pane shows the preview"
+            );
+        });
+
+        let second_pane = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.split_pane(
+                        first_pane.clone(),
+                        workspace::SplitDirection::Right,
                         window,
                         cx,
                     )
                 })
             })
-            .unwrap()
-            .await
             .unwrap();
-        cx.run_until_parked();
-
-        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
-        let preview = pane.read_with(cx, |pane, _| {
-            pane.active_item()
-                .and_then(|item| item.downcast::<MarkdownPreviewView>())
-                .unwrap()
-        });
-        let source = cx.read(|cx| {
-            assert!(preview.read(cx).shows_source());
+        open_project_file(
+            cx,
+            &project,
+            &multi_workspace,
+            "b.txt",
+            Some(&second_pane),
+            true,
+        )
+        .await;
+        open_project_file(
+            cx,
+            &project,
+            &multi_workspace,
+            "a.md",
+            Some(&second_pane),
+            true,
+        )
+        .await;
+        workspace.read_with(cx, |workspace, cx| {
             assert_eq!(
-                pane.read(cx).preview_item_id(),
-                Some(preview.entity_id()),
-                "the Split tab replaced a temporary tab"
+                workspace.items_of_type::<Editor>(cx).count(),
+                1,
+                "only b.txt"
             );
-            preview.read(cx).source_editor().unwrap()
-        });
-
-        multi_workspace
-            .update(cx, |_, window, cx| {
-                source.update(cx, |editor, cx| editor.insert("More ", window, cx));
-            })
-            .unwrap();
-        cx.run_until_parked();
-        pane.read_with(cx, |pane, _| {
+            assert_eq!(second_pane.read(cx).items_len(), 1);
+            assert_eq!(workspace.active_pane(), &first_pane);
             assert_eq!(
-                pane.preview_item_id(),
-                None,
-                "an edit keeps the tab, so it isn't replaced without a prompt"
+                workspace.active_item(cx).unwrap().item_id(),
+                preview.entity_id(),
+                "reopening the file in another pane shows its preview where it is"
             );
         });
     }
@@ -5725,6 +5809,91 @@ mod tests {
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
+    }
+
+    #[gpui::test]
+    async fn returning_to_the_source_reveals_its_tab_in_another_pane(cx: &mut TestAppContext) {
+        let (multi_workspace, editor) = open_markdown_file(cx, "note.md", "# Note\n").await;
+        let workspace = multi_workspace
+            .update(cx, |multi_workspace, _, _| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        register_markdown_language(&project, cx);
+        cx.run_until_parked();
+        let editor_count = |cx: &mut TestAppContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.items_of_type::<Editor>(cx).count()
+            })
+        };
+        let pane_count = |cx: &mut TestAppContext| {
+            workspace.read_with(cx, |workspace, _| workspace.panes().len())
+        };
+
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(OpenPreviewToTheSide), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let side_preview = workspace.read_with(cx, |workspace, cx| {
+            workspace.panes()[1]
+                .read(cx)
+                .active_item()
+                .and_then(|item| item.downcast::<MarkdownPreviewView>())
+                .unwrap()
+        });
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                side_preview.focus_handle(cx).focus(window, cx)
+            })
+            .unwrap();
+        dispatch_close_and_return_to_editor(cx, &multi_workspace, &side_preview);
+        cx.run_until_parked();
+        assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
+        assert_no_markdown_preview_items(cx, &multi_workspace);
+        assert_eq!(
+            editor_count(cx),
+            1,
+            "Show Source goes back to the source's tab"
+        );
+        assert_eq!(pane_count(cx), 1, "the pane the preview left empty closes");
+
+        let first_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let following = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let second_pane = workspace.split_pane(
+                        first_pane,
+                        workspace::SplitDirection::Right,
+                        window,
+                        cx,
+                    );
+                    let following = MarkdownPreviewView::create_following_markdown_view(
+                        workspace,
+                        editor.clone(),
+                        window,
+                        cx,
+                    );
+                    second_pane.update(cx, |pane, cx| {
+                        pane.add_item(Box::new(following.clone()), true, true, None, window, cx)
+                    });
+                    following
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        dispatch_close_and_return_to_editor(cx, &multi_workspace, &following);
+        cx.run_until_parked();
+        assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
+        assert_no_markdown_preview_items(cx, &multi_workspace);
+        assert_eq!(
+            editor_count(cx),
+            1,
+            "Show Source on a following preview goes back to the source's tab"
+        );
+        assert_eq!(pane_count(cx), 1);
     }
 
     #[gpui::test]
@@ -6484,7 +6653,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn automatic_previews_preserve_temporary_tab_semantics(cx: &mut TestAppContext) {
+    async fn clicking_another_file_opens_it_in_a_new_tab(cx: &mut TestAppContext) {
         let (project, workspace, multi_workspace) = markdown_workspace(
             cx,
             json!({
@@ -6496,7 +6665,9 @@ mod tests {
         .await;
         cx.update(|cx| set_auto_preview_enabled(cx, true));
 
-        for path in ["first.md", "second.md"] {
+        // A preview can't be edited to keep it, so a temporary tab would be lost to the next
+        // file clicked.
+        for (opened_count, path) in [(1, "first.md"), (2, "second.md")] {
             let open = multi_workspace
                 .update(cx, |_, window, cx| {
                     workspace.update(cx, |workspace, cx| {
@@ -6518,10 +6689,11 @@ mod tests {
             let preview = cx.update(|cx| {
                 let pane = workspace.read(cx).active_pane().read(cx);
                 let preview = pane
-                    .preview_item()
+                    .active_item()
                     .and_then(|item| item.downcast::<MarkdownPreviewView>())
                     .unwrap();
-                assert_eq!(pane.items_len(), 1);
+                assert_eq!(pane.items_len(), opened_count);
+                assert_eq!(pane.preview_item_id(), None);
                 preview
             });
             assert_eq!(preview_source_path(cx, &preview).as_ref(), rel_path(path));
