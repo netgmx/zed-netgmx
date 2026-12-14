@@ -280,6 +280,7 @@ pub enum MarkdownPreviewEvent {
     SourceDirtyChanged,
     SourceSelectionsChanged,
     SourceEdited,
+    SourceBufferEdited,
     ViewModeChanged,
 }
 
@@ -634,18 +635,24 @@ impl MarkdownPreviewView {
         if show_source {
             Self::take_source_from_other_previews(workspace, preview, window, cx);
         }
-        if show_source && let Some(editor) = preview.read(cx).source_editor() {
-            Self::connect_to_workspace(&editor, workspace, window, cx);
-        }
+        // An editor can be drawn in one place only. Its tab beside the preview moves into the
+        // preview's, while one in another pane, such as beside a preview opened to the side,
+        // stays where it is.
         if show_source
             && let Some(editor) = preview.read(cx).source_editor()
-            && let Some(editor_pane) = workspace.pane_for(&editor)
+            && let Some(editor_pane) = Self::pane_with_tab(workspace, &editor, cx)
         {
-            // An editor can be drawn in one place only, so it leaves its tab to be shown here.
-            let editor_id = editor.entity_id();
-            editor_pane.update(cx, |editor_pane, cx| {
-                editor_pane.remove_item(editor_id, false, true, window, cx);
-            });
+            if Self::pane_with_tab(workspace, preview, cx).as_ref() == Some(&editor_pane) {
+                let editor_id = editor.entity_id();
+                editor_pane.update(cx, |editor_pane, cx| {
+                    editor_pane.remove_item(editor_id, false, false, window, cx);
+                });
+            } else {
+                Self::give_own_source(workspace, preview, &editor, window, cx);
+            }
+        }
+        if show_source && let Some(editor) = preview.read(cx).source_editor() {
+            Self::connect_to_workspace(&editor, workspace, window, cx);
         }
         preview.update(cx, |preview, cx| {
             preview.set_show_source(show_source, focus, window, cx);
@@ -690,19 +697,41 @@ impl MarkdownPreviewView {
                         && other.read(cx).shows_source()
                         && other.read(cx).source_editor().as_ref() == Some(&editor)
                 });
-        if !shown_by_another_preview {
-            return;
+        if shown_by_another_preview {
+            Self::give_own_source(workspace, preview, &editor, window, cx);
         }
-        let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
-            return;
-        };
+    }
+
+    // Unlike `Workspace::pane_for`, which catches up only once the pane's events are handled,
+    // this sees a tab removed moments ago as gone.
+    fn pane_with_tab(
+        workspace: &Workspace,
+        item: &dyn ItemHandle,
+        cx: &App,
+    ) -> Option<Entity<Pane>> {
+        workspace
+            .panes()
+            .iter()
+            .find(|pane| pane.read(cx).index_for_item(item).is_some())
+            .cloned()
+    }
+
+    fn give_own_source(
+        workspace: &mut Workspace,
+        preview: &Entity<Self>,
+        editor: &Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Option<Entity<Editor>> {
+        let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
         let project = workspace.project().clone();
         let own_editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
         preview.update(cx, |preview, cx| {
-            preview.set_editor(own_editor, window, cx);
+            preview.set_editor(own_editor.clone(), window, cx);
             let source_held_elsewhere = preview.is_source_held_elsewhere(workspace, cx);
             preview.set_source_held_elsewhere(source_held_elsewhere, cx);
         });
+        Some(own_editor)
     }
 
     // Search and the toolbar act on the source while it's shown, so they must pick up a change
@@ -748,17 +777,31 @@ impl MarkdownPreviewView {
         cx: &mut Context<Workspace>,
     ) {
         Self::take_source_from_other_previews(workspace, preview, window, cx);
-        let Some(editor) = preview.read(cx).source_editor() else {
+        let Some(mut editor) = preview.read(cx).source_editor() else {
             return;
         };
-        if !workspace.activate_item(&editor, true, true, window, cx) {
-            Self::add_source_editor(workspace, editor.clone(), pane, window, cx);
-            Self::carry_pin(pane, preview, &editor, window, cx);
+        match Self::pane_with_tab(workspace, &editor, cx) {
+            Some(editor_pane) if &editor_pane == pane => {
+                workspace.activate_item(&editor, true, true, window, cx);
+            }
+            // A source with a tab in another pane, such as one beside a preview opened to the
+            // side, keeps that tab, and this tab becomes an editor of its own.
+            editor_pane => {
+                if editor_pane.is_some() {
+                    let Some(own_editor) =
+                        Self::give_own_source(workspace, preview, &editor, window, cx)
+                    else {
+                        return;
+                    };
+                    editor = own_editor;
+                }
+                Self::add_source_editor(workspace, editor.clone(), pane, window, cx);
+                Self::carry_pin(pane, preview, &editor, window, cx);
+            }
         }
-        // When the source was activated in another pane, this one may be left empty.
         let preview_id = preview.entity_id();
         pane.update(cx, |pane, cx| {
-            pane.remove_item(preview_id, false, true, window, cx);
+            pane.remove_item(preview_id, false, false, window, cx);
         });
     }
 
@@ -1179,6 +1222,11 @@ impl MarkdownPreviewView {
                     }
                     EditorEvent::BufferEdited { .. } | EditorEvent::BuffersEdited { .. } => {
                         this.update_markdown_from_active_editor(true, false, window, cx);
+                        // Edits made elsewhere, such as a project-wide replace, reach the buffer
+                        // without passing through the source, and must update its stored copy too.
+                        if this.is_dirty(cx) {
+                            cx.emit(MarkdownPreviewEvent::SourceBufferEdited);
+                        }
                     }
                     EditorEvent::FileHandleChanged => {
                         this.base_directory =
@@ -2603,7 +2651,7 @@ impl Item for MarkdownPreviewView {
             MarkdownPreviewEvent::SourceEdited => {
                 f(workspace::item::ItemEvent::Edit);
             }
-            MarkdownPreviewEvent::ViewModeChanged => {}
+            MarkdownPreviewEvent::SourceBufferEdited | MarkdownPreviewEvent::ViewModeChanged => {}
         }
     }
 
@@ -3090,7 +3138,11 @@ impl SerializableItem for MarkdownPreviewView {
                     .session
                     .restore_unsaved_buffers
             })?;
-            if let Some(contents) = contents.filter(|_| restore_unsaved_buffers) {
+            // A buffer another tab already restored or edited holds the newer text.
+            let buffer_has_unsaved_edits = buffer.read_with(cx, |buffer, _| buffer.is_dirty());
+            if let Some(contents) =
+                contents.filter(|_| restore_unsaved_buffers && !buffer_has_unsaved_edits)
+            {
                 let mtime = mtime_seconds.zip(mtime_nanos).map(|(seconds, nanos)| {
                     MTime::from_seconds_and_nanos(seconds as u64, nanos as u32)
                 });
@@ -3193,7 +3245,7 @@ impl SerializableItem for MarkdownPreviewView {
             MarkdownPreviewEvent::SourceEditorChanged
                 | MarkdownPreviewEvent::SourceFileHandleChanged
                 | MarkdownPreviewEvent::SourceDirtyChanged
-                | MarkdownPreviewEvent::SourceEdited
+                | MarkdownPreviewEvent::SourceBufferEdited
                 | MarkdownPreviewEvent::ViewModeChanged
         )
     }
@@ -4561,6 +4613,18 @@ mod tests {
                 .is_some_and(|contents| contents.starts_with("More ")),
             "edits are stored as they're made, so a crash keeps them"
         );
+        let buffer = cx.read(|cx| editor.read(cx).buffer().read(cx).as_singleton().unwrap());
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "Replaced ")], None, cx)
+        });
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        assert!(
+            stored_unsaved_edits(cx, &multi_workspace, &preview)
+                .is_some_and(|contents| contents.starts_with("Replaced More ")),
+            "edits made outside the source, like a project-wide replace, are stored too"
+        );
         cx.read(|cx| {
             let searchable = active.to_searchable_item_handle(cx).unwrap();
             assert_eq!(
@@ -4583,6 +4647,7 @@ mod tests {
             })
             .unwrap();
         serialization.await.unwrap();
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "Newer ")], None, cx));
         let restore = multi_workspace
             .update(cx, |multi_workspace, window, cx| {
                 let workspace = multi_workspace.workspace().clone();
@@ -4601,8 +4666,11 @@ mod tests {
         cx.read(|cx| {
             let restored_source = restored.read(cx).source_editor().unwrap();
             assert!(
-                restored_source.read(cx).text(cx).starts_with("More "),
-                "a restart restores the unsaved edits"
+                restored_source
+                    .read(cx)
+                    .text(cx)
+                    .starts_with("Newer Replaced More "),
+                "a restore never replaces newer unsaved edits with an older stored copy"
             );
         });
         drop(restored);
@@ -4733,53 +4801,95 @@ mod tests {
         set_mode(cx, &preview, MarkdownViewMode::Split);
         assert_eq!(
             pane_count(cx),
-            1,
-            "the source leaves its pane to be shown beside the preview"
+            2,
+            "the source keeps its tab in the other pane"
         );
+        let preview_source = cx.read(|cx| {
+            assert!(preview.read(cx).shows_source());
+            preview.read(cx).source_editor().unwrap()
+        });
         multi_workspace
             .update(cx, |multi_workspace, _, cx| {
                 let workspace = multi_workspace.workspace().read(cx);
-                assert!(workspace.pane_for(&editor).is_none());
                 assert_eq!(
-                    workspace
-                        .active_pane()
+                    workspace.panes()[0]
                         .read(cx)
                         .active_item()
                         .unwrap()
                         .item_id(),
-                    preview.entity_id()
+                    editor.entity_id(),
+                    "the source's tab stays where it was"
+                );
+                assert_ne!(
+                    preview_source, editor,
+                    "an editor can be drawn in one place only"
+                );
+                assert_eq!(
+                    preview_source.read(cx).buffer().read(cx).as_singleton(),
+                    editor.read(cx).buffer().read(cx).as_singleton()
                 );
             })
             .unwrap();
         assert!(
-            cx.read(|cx| preview.is_dirty(cx)),
-            "the preview now holds the only copy of the unsaved changes"
+            !cx.read(|cx| preview.is_dirty(cx)),
+            "the source's own tab still holds its unsaved changes"
         );
 
-        set_mode(cx, &preview, MarkdownViewMode::Edit);
-        assert_eq!(pane_count(cx), 1);
-
-        let preview = open_side_preview(cx);
-        set_mode(cx, &preview, MarkdownViewMode::Edit);
-        assert_eq!(
-            pane_count(cx),
-            1,
-            "switching to Edit doesn't leave the preview's pane empty"
-        );
-        multi_workspace
-            .update(cx, |multi_workspace, _, cx| {
-                let workspace = multi_workspace.workspace().read(cx);
-                assert_eq!(
-                    workspace
-                        .active_pane()
+        let assert_side_tab_is_its_own_editor = |cx: &mut TestAppContext| {
+            assert_eq!(
+                pane_count(cx),
+                2,
+                "switching to Edit leaves the source's tab and the preview's pane alone"
+            );
+            multi_workspace
+                .update(cx, |multi_workspace, _, cx| {
+                    let workspace = multi_workspace.workspace().read(cx);
+                    assert_eq!(
+                        workspace.panes()[0]
+                            .read(cx)
+                            .active_item()
+                            .unwrap()
+                            .item_id(),
+                        editor.entity_id()
+                    );
+                    let side_editor = workspace.panes()[1]
                         .read(cx)
                         .active_item()
-                        .unwrap()
-                        .item_id(),
-                    editor.entity_id()
-                );
+                        .and_then(|item| item.downcast::<Editor>())
+                        .expect("the preview's tab becomes an editor");
+                    assert_ne!(side_editor, editor);
+                    side_editor
+                })
+                .unwrap()
+        };
+        set_mode(cx, &preview, MarkdownViewMode::Edit);
+        let side_editor = assert_side_tab_is_its_own_editor(cx);
+
+        multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    MarkdownPreviewView::set_view_mode(
+                        workspace,
+                        &side_editor,
+                        MarkdownViewMode::Preview,
+                        window,
+                        cx,
+                    );
+                })
             })
             .unwrap();
+        cx.run_until_parked();
+        let preview = multi_workspace
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.workspace().read(cx).panes()[1]
+                    .read(cx)
+                    .active_item()
+                    .and_then(|item| item.downcast::<MarkdownPreviewView>())
+                    .unwrap()
+            })
+            .unwrap();
+        set_mode(cx, &preview, MarkdownViewMode::Edit);
+        assert_side_tab_is_its_own_editor(cx);
     }
 
     #[gpui::test]
@@ -5264,6 +5374,15 @@ mod tests {
     async fn a_following_preview_does_not_silence_unsaved_changes(cx: &mut TestAppContext) {
         let (project, workspace, multi_workspace) =
             markdown_workspace(cx, json!({ "note.md": "# Note\n" }), false).await;
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.autosave = Some(workspace::AutosaveSetting::AfterDelay {
+                        milliseconds: 100.into(),
+                    });
+                });
+            });
+        });
         let item = open_project_file(cx, &project, &multi_workspace, "note.md", None, true).await;
         let editor = item.downcast::<Editor>().unwrap();
         multi_workspace
@@ -5301,6 +5420,12 @@ mod tests {
         assert!(
             cx.read(|cx| preview.read(cx).is_dirty(cx)),
             "closing or quitting must ask about the edits"
+        );
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(
+            !cx.read(|cx| editor.read(cx).is_dirty(cx)),
+            "a source shared with a following preview still autosaves"
         );
     }
 
