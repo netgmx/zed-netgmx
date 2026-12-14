@@ -5498,7 +5498,7 @@ impl GitPanel {
             };
             repository
                 .project_path_to_repo_path(&project_path, cx)
-                .is_some_and(|repo_path| repository.status_for_path(&repo_path).is_some())
+                .is_some_and(|repo_path| self.projected_entries_by_path.contains_key(&repo_path))
         });
         if !changes_listed_file {
             return;
